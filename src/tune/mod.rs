@@ -113,7 +113,7 @@ pub fn run_cli(args: &[String]) {
         "ProKnight",
         "ProSilver",
         "Horse",
-        "Dragon"
+        "Dragon",
     ];
     for (name, (&old_v, &new_v)) in names
         .iter()
@@ -129,7 +129,7 @@ pub fn run_cli(args: &[String]) {
     }
     println!("--- Tuned Hand Values ---");
     let hand_names = [
-        "Pawn", "Lance", "Knight", "Silver", "Gold", "Bishop", "Rook"
+        "Pawn", "Lance", "Knight", "Silver", "Gold", "Bishop", "Rook",
     ];
     for (name, (&old_v, &new_v)) in hand_names
         .iter()

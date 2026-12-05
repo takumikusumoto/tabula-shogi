@@ -132,16 +132,20 @@ impl Move {
         }
     }
 
-    /// USI文字列から Move を復元
+    /// USI文字列から Move を復元（非 ASCII・末尾ゴミ・小文字駒打ちは `None`）
     pub fn from_usi(s: &str) -> Option<Self> {
         let trimmed = s.trim();
-        if trimmed.len() < 4 {
+        if !trimmed.is_ascii() {
             return None;
         }
+        let bytes = trimmed.as_bytes();
 
         // 駒打ち形式: "P*7f"
-        if trimmed.chars().nth(1) == Some('*') {
-            let pt_char = trimmed.chars().next()?;
+        if bytes.len() == 4 && bytes[1] == b'*' {
+            let pt_char = bytes[0] as char;
+            if !pt_char.is_ascii_uppercase() {
+                return None;
+            }
             let (pt, _) = PieceType::from_sfen_char(pt_char)?;
             pt.hand_index()?;
             let to_sq = Square::from_usi(&trimmed[2..4])?;
@@ -149,9 +153,13 @@ impl Move {
         }
 
         // 通常手: "7g7f" または 成り "8h2b+"
+        let promote = match bytes.len() {
+            4 => false,
+            5 if bytes[4] == b'+' => true,
+            _ => return None,
+        };
         let from_sq = Square::from_usi(&trimmed[0..2])?;
         let to_sq = Square::from_usi(&trimmed[2..4])?;
-        let promote = trimmed.len() >= 5 && trimmed.ends_with('+');
         Some(Move::normal(from_sq, to_sq, promote))
     }
 }
@@ -165,5 +173,43 @@ impl fmt::Debug for Move {
 impl fmt::Display for Move {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.to_usi())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_usi_accepts_canonical_moves_and_rejects_malformed_or_non_ascii_input() {
+        assert_eq!(
+            Move::from_usi("7g7f").map(Move::to_usi).as_deref(),
+            Some("7g7f")
+        );
+        assert_eq!(
+            Move::from_usi("8h2b+").map(Move::to_usi).as_deref(),
+            Some("8h2b+")
+        );
+        assert_eq!(
+            Move::from_usi("P*5b").map(Move::to_usi).as_deref(),
+            Some("P*5b")
+        );
+        assert_eq!(
+            Move::from_usi("  7g7f\n").map(Move::to_usi).as_deref(),
+            Some("7g7f")
+        );
+
+        // Non-ASCII UTF-8 must return None without panicking on byte slicing.
+        assert_eq!(Move::from_usi("あいうえ"), None);
+        assert_eq!(Move::from_usi("7gあ"), None);
+        assert_eq!(Move::from_usi("P*あ"), None);
+
+        // Trailing garbage, lowercase drops, and invalid promotions must be rejected.
+        assert_eq!(Move::from_usi("7g7fextra"), None);
+        assert_eq!(Move::from_usi("7g7fx"), None);
+        assert_eq!(Move::from_usi("8h2b++"), None);
+        assert_eq!(Move::from_usi("p*5b"), None);
+        assert_eq!(Move::from_usi("P*5b+"), None);
+        assert_eq!(Move::from_usi("K*5b"), None);
     }
 }

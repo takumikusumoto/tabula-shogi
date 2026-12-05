@@ -1,3 +1,6 @@
+mod common;
+
+use common::TestTempDir;
 use tabula_shogi::board::Position;
 use tabula_shogi::selfplay::csa::CsaSerializer;
 use tabula_shogi::selfplay::dataset::{DatasetEntry, DatasetHandler};
@@ -111,7 +114,7 @@ fn two_ply_record(result: GameResult) -> GameRecord {
                 side_to_move: Color::White,
                 mv: Move::normal(Square::new(2, 2), Square::new(2, 3), false),
                 score: -12,
-            }
+            },
         ],
         result,
         total_plies: 2,
@@ -335,7 +338,8 @@ fn test_dataset_relabel_deep() {
 fn test_streaming_batch_reader() {
     use tabula_shogi::selfplay::DatasetBatchReader;
 
-    let test_path = "target/test_streaming_dataset.tsv";
+    let temp = TestTempDir::new("streaming_dataset");
+    let test_path = temp.file_path("test_streaming_dataset.tsv");
     let pos_start = Position::startpos();
     let entries = vec![
         DatasetEntry {
@@ -346,11 +350,10 @@ fn test_streaming_batch_reader() {
         };
         15
     ];
-    let _ = std::fs::remove_file(test_path);
-    DatasetHandler::append_to_file(test_path, &entries).expect("Failed to write test dataset");
+    DatasetHandler::append_to_file(&test_path, &entries).expect("Failed to write test dataset");
 
     // バッチサイズ 4 でストリーミング読込 (4, 4, 4, 3, None)
-    let mut reader = DatasetBatchReader::from_file(test_path, 4).expect("Failed to open reader");
+    let mut reader = DatasetBatchReader::from_file(&test_path, 4).expect("Failed to open reader");
     let mut total_read = 0;
     let mut batch_count = 0;
 
@@ -366,8 +369,6 @@ fn test_streaming_batch_reader() {
 
     assert_eq!(total_read, 15);
     assert_eq!(batch_count, 4);
-
-    let _ = std::fs::remove_file(test_path);
 }
 
 #[test]

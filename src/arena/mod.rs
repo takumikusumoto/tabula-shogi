@@ -1,6 +1,7 @@
 pub mod loop_pipeline;
 pub mod match_runner;
 pub mod sprt;
+pub mod usi_match;
 pub mod workspace;
 
 pub use loop_pipeline::{LoopArenaParams, LoopConfig, LoopTrainingParams, SelfImprovementLoop};

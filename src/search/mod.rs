@@ -1,6 +1,8 @@
 pub mod dfpn;
 pub mod engine;
+pub mod lmr;
 pub mod ordering;
+pub mod pruning;
 mod qsearch;
 pub mod see;
 pub mod time_mgr;
@@ -11,4 +13,4 @@ pub use engine::{SearchEngine, SearchEvent, SearchInfo, SearchOutcome};
 pub use ordering::MoveOrderer;
 pub use see::SEE;
 pub use time_mgr::{TimeControl, TimeManager};
-pub use tt::{NodeType, TTEntry, TranspositionTable};
+pub use tt::{GENERATION_MASK, NONE_EVAL, NodeType, TTEntry, TranspositionTable};

@@ -1,3 +1,6 @@
+mod common;
+
+use common::TestTempDir;
 use tabula_shogi::board::Position;
 use tabula_shogi::eval::halfkp::{
     HALFKP_ACTIVATION_MAX, HALFKP_BIAS_SCALE, HALFKP_FEATURE_SCALE, HALFKP_HIDDEN_SIZE,
@@ -133,15 +136,16 @@ fn test_halfkp_accumulator_special_moves_exactness() {
 #[test]
 fn test_halfkp_roundtrip_serialization() {
     let eval = HalfKPEvaluator::new();
-    let test_path = "test_halfkp_temp.bin";
+    let temp = TestTempDir::new("halfkp_roundtrip");
+    let test_path = temp.file_path("test_halfkp_temp.bin");
 
-    eval.save_to_file(test_path)
+    eval.save_to_file(&test_path)
         .expect("Failed to save HalfKP binary");
 
-    let header = std::fs::read(test_path).expect("read saved model header");
+    let header = std::fs::read(&test_path).expect("read saved model header");
     assert_eq!(&header[..8], HALFKP_MAGIC);
 
-    let loaded = HalfKPEvaluator::load_from_file(test_path).expect("Failed to load HalfKP binary");
+    let loaded = HalfKPEvaluator::load_from_file(&test_path).expect("Failed to load HalfKP binary");
 
     assert_eq!(loaded.feature_biases, eval.feature_biases);
     assert_eq!(loaded.output_weights, eval.output_weights);
@@ -153,18 +157,16 @@ fn test_halfkp_roundtrip_serialization() {
         loaded.feature_weights[100_000],
         eval.feature_weights[100_000]
     );
-
-    let _ = std::fs::remove_file(test_path);
 }
 
 #[test]
 fn test_halfkp_legacy_format_is_rejected_explicitly() {
-    let legacy_path = "target/test_legacy_halfkp.bin";
-    std::fs::write(legacy_path, b"TABU_HKP").expect("write legacy header fixture");
+    let temp = TestTempDir::new("halfkp_legacy");
+    let legacy_path = temp.file_path("test_legacy_halfkp.bin");
+    std::fs::write(&legacy_path, b"TABU_HKP").expect("write legacy header fixture");
 
-    let error = HalfKPEvaluator::load_from_file(legacy_path)
+    let error = HalfKPEvaluator::load_from_file(&legacy_path)
         .expect_err("legacy unscaled weights must never be interpreted as Q6/Q9 weights");
-    let _ = std::fs::remove_file(legacy_path);
 
     assert!(error.contains("Legacy HalfKP format TABU_HKP"));
     assert!(error.contains("export-halfkp"));
@@ -245,12 +247,12 @@ fn test_halfkp_save_load_roundtrip_and_boundary_checks() {
     eval.output_weights[255] = -240;
     eval.output_bias = 777;
 
-    let path = "target/test_halfkp_nonzero.bin";
-    eval.save_to_file(path)
+    let temp = TestTempDir::new("halfkp_boundary");
+    let path = temp.file_path("test_halfkp_nonzero.bin");
+    eval.save_to_file(&path)
         .expect("Failed to save HalfKP model");
 
-    let loaded = HalfKPEvaluator::load_from_file(path).expect("Failed to load HalfKP model");
-    let _ = std::fs::remove_file(path);
+    let loaded = HalfKPEvaluator::load_from_file(&path).expect("Failed to load HalfKP model");
 
     assert_eq!(eval.output_bias, loaded.output_bias);
     assert_eq!(eval.output_weights, loaded.output_weights);
@@ -262,10 +264,9 @@ fn test_halfkp_save_load_roundtrip_and_boundary_checks() {
     assert_eq!(eval.evaluate(&pos), loaded.evaluate(&pos));
 
     // 境界検証テスト: 途中で切れたファイル (100バイト)
-    let corrupted_path = "target/corrupted_halfkp.bin";
-    std::fs::write(corrupted_path, vec![0u8; 100]).unwrap();
-    let res = HalfKPEvaluator::load_from_file(corrupted_path);
-    let _ = std::fs::remove_file(corrupted_path);
+    let corrupted_path = temp.file_path("corrupted_halfkp.bin");
+    std::fs::write(&corrupted_path, vec![0u8; 100]).unwrap();
+    let res = HalfKPEvaluator::load_from_file(&corrupted_path);
     assert!(
         res.is_err(),
         "Truncated model file must return Err, not panic"
@@ -321,20 +322,18 @@ fn test_halfkp_search_legal_moves_across_game_progression() {
 #[test]
 fn test_halfkp_save_auto_creates_parent_directories() {
     let eval = HalfKPEvaluator::new();
-    let deep_path = "target/test_deep_dir_auto_create/sub/models/test_model.bin";
-    let _ = std::fs::remove_dir_all("target/test_deep_dir_auto_create");
+    let temp = TestTempDir::new("halfkp_deep_dir");
+    let deep_path = temp.file_path("sub/models/test_model.bin");
 
     // 親ディレクトリが存在しない状態から save_to_file が成功すること
-    eval.save_to_file(deep_path)
+    eval.save_to_file(&deep_path)
         .expect("save_to_file must automatically create parent directories");
     assert!(
-        std::path::Path::new(deep_path).exists(),
+        std::path::Path::new(&deep_path).exists(),
         "Saved model file must exist"
     );
 
-    let loaded = HalfKPEvaluator::load_from_file(deep_path)
+    let loaded = HalfKPEvaluator::load_from_file(&deep_path)
         .expect("Must be able to load model from created path");
     assert_eq!(eval.output_bias, loaded.output_bias);
-
-    let _ = std::fs::remove_dir_all("target/test_deep_dir_auto_create");
 }

@@ -31,11 +31,17 @@ fn main() {
         "match" => {
             run_match(&args[2..]);
         }
+        "usi-match" => {
+            if let Err(e) = tabula_shogi::arena::usi_match::run_cli(&args[2..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         "loop" => {
             run_loop(&args[2..]);
         }
         "bench" => {
-            run_benchmark();
+            run_benchmark(&args[2..]);
         }
         "--help" | "-h" | "help" => {
             print_main_help();
@@ -284,33 +290,264 @@ OPTIONS:
     println!("======================================");
 }
 
-fn run_benchmark() {
+/// 連続手ウォーム TT 監査用の決定論的 44 手手順（横歩取り・駒取り・駒打ち・成り・取り返しを網羅）
+/// 評価関数や探索変更に依存せず同一局面列を再現するため、固定手順を採用する。
+const WARM_BENCH_MOVES: [&str; 44] = [
+    "7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b", "2e2d", "2c2d", "2h2d", "P*2c",
+    "2d3d", "2b8h", "7i8h", "B*2e", "3d3f", "2e3f", "3g3f", "R*2g", "B*5e", "2a3c", "2i3g", "5a4b",
+    "B*1e", "2g2i+", "3g4e", "2c2d", "4e3c", "3b3c", "3i2h", "N*2g", "1e3g", "3c4d", "5e4f",
+    "2g1i+", "2h1i", "4d4e", "1i2h", "4e4f", "3g4f", "L*2b", "G*1i", "B*2f",
+];
+
+/// すべて 40 駒完全整合の決定論的ベンチマーク局面
+const BENCH_POSITIONS: [(&str, &str); 4] = [
+    (
+        "startpos",
+        "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+    ),
+    (
+        "midgame-hand",
+        "lnsg3nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b Pp 35",
+    ),
+    (
+        "tactical-promo",
+        "ln1gk1snl/1r4gb1/p1pPpp1pp/1p4p2/9/2P4P1/PP2PP2P/1B5R1/LNSGKGSNL b Pps 41",
+    ),
+    (
+        "midgame-white",
+        "lnsg3nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L w Pp 36",
+    ),
+];
+
+fn select_bench_positions(
+    position_filter: Option<&str>,
+) -> Result<Vec<(&'static str, &'static str)>, String> {
+    match position_filter {
+        None => Ok(BENCH_POSITIONS.to_vec()),
+        Some(name) => BENCH_POSITIONS
+            .iter()
+            .copied()
+            .find(|(pos_name, _)| *pos_name == name)
+            .map(|entry| vec![entry])
+            .ok_or_else(|| {
+                let valid = BENCH_POSITIONS
+                    .iter()
+                    .map(|(n, _)| *n)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Unknown --position '{name}'. Valid positions: {valid}")
+            }),
+    }
+}
+
+fn run_bench_search(
+    engine: &mut tabula_shogi::search::SearchEngine,
+    pos: &mut tabula_shogi::board::Position,
+    depth: u8,
+    verbose: bool,
+) -> (Option<tabula_shogi::types::Move>, i32) {
+    if !verbose {
+        return engine.search_fixed_depth(pos, depth);
+    }
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use tabula_shogi::search::{SearchEvent, TimeControl};
+
+    let tc = TimeControl {
+        depth: Some(depth),
+        ..Default::default()
+    };
+    let outcome = engine.search_with_events(pos, &tc, Arc::new(AtomicBool::new(false)), |ev| {
+        if let SearchEvent::Iteration(info) = ev {
+            let score_str = match info.mate_in() {
+                Some(m) => format!("mate {m:+}"),
+                None => format!("cp {:+6}", info.score),
+            };
+            let pv_str = info
+                .pv
+                .iter()
+                .map(|m| m.to_usi())
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!(
+                "    info depth {:2} score {score_str} time {:5}ms nodes {:9} nps {:9} pv {pv_str}",
+                info.depth, info.elapsed_ms, info.nodes, info.nps
+            );
+        }
+    });
+    (outcome.best_move(), outcome.score())
+}
+
+fn run_benchmark(args: &[String]) {
     use std::time::Instant;
     use tabula_shogi::board::Position;
     use tabula_shogi::search::SearchEngine;
+    use tabula_shogi::types::Move;
 
-    println!("TabulaShogi Benchmark (Depth 6 search on startpos)...");
-    let mut engine = SearchEngine::new(64);
-    let mut pos = Position::startpos();
-    let start = Instant::now();
-    let (best_mv, score) = engine.search_fixed_depth(&mut pos, 6);
-    let elapsed = start.elapsed();
-    let nodes = engine.nodes();
-    let nps = if elapsed.as_millis() > 0 {
-        (nodes as u128 * 1000) / elapsed.as_millis()
+    let parser = ArgParser::new(args);
+    if parser.has_flag("--help", Some("-h")) {
+        println!("TabulaShogi Search Benchmark");
+        println!("USAGE:\n    tabula-shogi bench [OPTIONS]");
+        println!("OPTIONS:");
+        println!(
+            "    -d, --depth <D>                  Fixed search depth per position [default: 6, or 5 with --warm]"
+        );
+        println!("        --eval <HCE|NNUE|HALFKP|PATH> Evaluation model [default: HCE]");
+        println!(
+            "        --hash <MB>                  TT size in MiB [default: 64, or 16 with --warm]"
+        );
+        println!(
+            "        --warm                       Run consecutive-move warm-TT audit (no clear between moves)"
+        );
+        println!(
+            "        --position <NAME>            Run only one built-in position (startpos|midgame-hand|tactical-promo|midgame-white)"
+        );
+        println!(
+            "    -v, --verbose                    Print per-depth search info (score, nodes, NPS, PV)"
+        );
+        return;
+    }
+
+    let warm = parser.has_flag("--warm", None);
+    let verbose = parser.has_flag("--verbose", Some("-v"));
+    let has_position_flag = parser.has_flag("--position", None);
+    let position_filter = parser.get_string("--position", None);
+    if has_position_flag {
+        if position_filter
+            .as_deref()
+            .is_none_or(|v| v.starts_with('-'))
+        {
+            eprintln!("Error: --position requires a position name.");
+            std::process::exit(1);
+        }
+        if warm {
+            eprintln!("Error: --position cannot be combined with --warm.");
+            std::process::exit(1);
+        }
+    }
+    let selected_positions = if warm {
+        Vec::new()
+    } else {
+        select_bench_positions(position_filter.as_deref()).unwrap_or_else(|e| {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        })
+    };
+
+    let depth: u8 = parser
+        .get_value("--depth", Some("-d"))
+        .unwrap_or(if warm { 5 } else { 6 });
+    let hash_mb: usize = parser
+        .get_value::<usize>("--hash", None)
+        .unwrap_or(if warm { 16 } else { 64 })
+        .max(1);
+    let eval_desc = parser
+        .get_string("--eval", None)
+        .unwrap_or_else(|| "HCE".to_string());
+    let (eval_label, eval_mode) = parse_eval_mode(&eval_desc);
+
+    let mut engine = SearchEngine::new(hash_mb).with_eval_mode(eval_mode);
+    engine.use_book = false;
+
+    if warm {
+        println!(
+            "=== TabulaShogi Warm-TT Consecutive Benchmark (Depth {depth}, Eval: {eval_label}, Hash: {hash_mb}MiB, Book: OFF) ==="
+        );
+        let mut pos = Position::startpos();
+        let mut total_nodes: u64 = 0;
+        let mut total_search_elapsed = std::time::Duration::ZERO;
+        let mut turns = 0usize;
+
+        for (ply_idx, chunk) in WARM_BENCH_MOVES.chunks(2).enumerate() {
+            let start = Instant::now();
+            let (best_mv, score) = run_bench_search(&mut engine, &mut pos, depth, verbose);
+            let elapsed = start.elapsed();
+            let nodes = engine.nodes();
+            total_nodes += nodes;
+            total_search_elapsed += elapsed;
+            turns += 1;
+            let nps = if elapsed.as_secs_f64() > 0.0 {
+                (nodes as f64 / elapsed.as_secs_f64()) as u64
+            } else {
+                0
+            };
+            println!(
+                "  [turn {:2} ply {:2}] Best: {:6} | Score: {:+6} cp | Nodes: {:8} | Time: {:6.3}s | NPS: {:9} | TTgen: {:2}",
+                ply_idx + 1,
+                ply_idx * 2,
+                best_mv
+                    .map(|m| m.to_usi())
+                    .unwrap_or_else(|| "none".to_string()),
+                score,
+                nodes,
+                elapsed.as_secs_f64(),
+                nps,
+                engine.tt.generation()
+            );
+
+            for mv_str in chunk {
+                let mv = Move::from_usi(mv_str).expect("Built-in warm bench move must parse");
+                pos.do_move(mv);
+            }
+        }
+
+        let total_nps = if total_search_elapsed.as_secs_f64() > 0.0 {
+            (total_nodes as f64 / total_search_elapsed.as_secs_f64()) as u64
+        } else {
+            0
+        };
+        println!(
+            "--------------------------------------------------------------------------------------------"
+        );
+        println!(
+            "Warm Total ({turns} turns): {total_nodes} nodes in {:.3}s | Overall NPS: {total_nps}",
+            total_search_elapsed.as_secs_f64()
+        );
+        return;
+    }
+
+    println!(
+        "=== TabulaShogi Benchmark (Depth {depth}, Eval: {eval_label}, Hash: {hash_mb}MiB, Book: OFF) ==="
+    );
+
+    let mut total_nodes: u64 = 0;
+    let mut total_search_elapsed = std::time::Duration::ZERO;
+
+    for (name, sfen) in selected_positions {
+        engine.clear();
+        let mut pos = Position::from_sfen(sfen).expect("Built-in bench SFEN must be valid");
+        let start = Instant::now();
+        let (best_mv, score) = run_bench_search(&mut engine, &mut pos, depth, verbose);
+        let elapsed = start.elapsed();
+        let nodes = engine.nodes();
+        total_nodes += nodes;
+        total_search_elapsed += elapsed;
+        let nps = if elapsed.as_secs_f64() > 0.0 {
+            (nodes as f64 / elapsed.as_secs_f64()) as u64
+        } else {
+            0
+        };
+        println!(
+            "  [{name:14}] Best: {:6} | Score: {:+6} cp | Nodes: {:9} | Time: {:6.3}s | NPS: {:9}",
+            best_mv
+                .map(|m| m.to_usi())
+                .unwrap_or_else(|| "none".to_string()),
+            score,
+            nodes,
+            elapsed.as_secs_f64(),
+            nps
+        );
+    }
+
+    let total_nps = if total_search_elapsed.as_secs_f64() > 0.0 {
+        (total_nodes as f64 / total_search_elapsed.as_secs_f64()) as u64
     } else {
         0
     };
-
+    println!("-------------------------------------------------------------------------------");
     println!(
-        "BestMove: {}, Score: {} cp, Nodes: {}, Time: {:.2}s, NPS: {}",
-        best_mv
-            .map(|m| m.to_usi())
-            .unwrap_or_else(|| "none".to_string()),
-        score,
-        nodes,
-        elapsed.as_secs_f64(),
-        nps
+        "Total: {total_nodes} nodes in {:.3}s | Overall NPS: {total_nps}",
+        total_search_elapsed.as_secs_f64()
     );
 }
 
@@ -491,6 +728,7 @@ COMMANDS:
     train-nnue  Scratch NNUE neural network trainer (backprop + Adam)
     export-halfkp Export a float HalfKP checkpoint to scaled TABU_HK2 weights
     match       Arena game-pair match between two models with SPRT testing
+    usi-match   Binary-to-binary USI Match harness (Baseline Engine vs Test Engine)
     loop        Full autonomous self-improvement loop (selfplay -> train -> match -> promote)
     bench       Run search performance benchmark on standard positions
 
@@ -502,4 +740,61 @@ Run 'tabula-shogi <COMMAND> --help' for details on a specific command.
 "#,
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BENCH_POSITIONS, WARM_BENCH_MOVES, run_bench_search, select_bench_positions};
+    use tabula_shogi::board::Position;
+    use tabula_shogi::movegen::MoveGenerator;
+    use tabula_shogi::search::SearchEngine;
+    use tabula_shogi::types::Move;
+
+    #[test]
+    fn warm_bench_trajectory_moves_are_all_legal_in_sequence() {
+        let mut pos = Position::startpos();
+        for (idx, mv_str) in WARM_BENCH_MOVES.iter().enumerate() {
+            let mv = Move::from_usi(mv_str)
+                .unwrap_or_else(|| panic!("WARM_BENCH_MOVES[{idx}] '{mv_str}' failed to parse"));
+            let legal = MoveGenerator::generate_legal_moves(&mut pos);
+            assert!(
+                legal.contains(&mv),
+                "WARM_BENCH_MOVES[{idx}] '{mv_str}' is illegal at ply {idx} (sfen={})",
+                pos.to_sfen()
+            );
+            pos.do_move(mv);
+        }
+    }
+
+    #[test]
+    fn select_bench_positions_filters_built_ins_and_rejects_unknown() {
+        let all = select_bench_positions(None).expect("None must select all built-in positions");
+        assert_eq!(all.len(), BENCH_POSITIONS.len());
+
+        for (name, sfen) in BENCH_POSITIONS {
+            let single = select_bench_positions(Some(name))
+                .unwrap_or_else(|e| panic!("valid position '{name}' must succeed: {e}"));
+            assert_eq!(single, vec![(name, sfen)]);
+        }
+
+        let err = select_bench_positions(Some("nonexistent"))
+            .expect_err("unknown position name must fail closed");
+        assert!(err.contains("nonexistent"));
+        assert!(err.contains("midgame-white"));
+    }
+
+    #[test]
+    fn verbose_bench_search_matches_quiet_fixed_depth_nodes_and_score() {
+        let mut pos = Position::startpos();
+        let mut quiet_engine = SearchEngine::new(4).with_use_book(false);
+        let quiet_res = run_bench_search(&mut quiet_engine, &mut pos, 3, false);
+        let quiet_nodes = quiet_engine.nodes();
+
+        let mut verbose_engine = SearchEngine::new(4).with_use_book(false);
+        let verbose_res = run_bench_search(&mut verbose_engine, &mut pos, 3, true);
+        let verbose_nodes = verbose_engine.nodes();
+
+        assert_eq!(verbose_res, quiet_res);
+        assert_eq!(verbose_nodes, quiet_nodes);
+    }
 }

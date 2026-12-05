@@ -1,10 +1,17 @@
-use super::ordering::MoveOrderer;
+use super::lmr::{LMR_MIN_DEPTH, LMR_MIN_MOVE_NUM, LmrInput, lmr_reduction};
+use super::ordering::{
+    CounterMoveTable, FROM_OR_DROP_COUNT, HistoryTable, MoveOrderer, apply_history_gravity,
+    history_bonus, move_from_or_drop_index,
+};
+use super::pruning::{
+    MovePruningInput, MovePruningNode, can_reverse_futility_prune, may_give_check,
+};
 use super::time_mgr::{TimeControl, TimeManager};
 use super::tt::{NodeType, TranspositionTable};
 use crate::board::Position;
 use crate::book::OpeningBook;
 use crate::movegen::MoveGenerator;
-use crate::types::Move;
+use crate::types::{Color, Move};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -14,10 +21,26 @@ pub(crate) const MATE_SCORE: i32 = 28_000;
 // --- 探索パラメータ定数 ---
 const TIME_CHECK_INTERVAL: u64 = 1024;
 const ASPIRATION_DELTA: i32 = 35;
-const REVERSE_FUTILITY_MARGIN: i32 = 120; // depth あたり
-const FUTILITY_MARGIN: i32 = 180;
 const MATE_SCORE_TT_MARGIN: i32 = 500;
 const MAX_TIMED_DEPTH: u8 = 32;
+/// Check Extension の安全上限（`depth <= MAX_TIMED_DEPTH` の範囲で `negamax` 側の延長到達 ply を
+/// `32 + 19 = 51` 以下に抑え、`qsearch` 含む全体の再帰深さは `check_node_and_time` の `ply >= 64` で打ち切る）
+const CHECK_EXT_MAX_DEPTH: u8 = 20;
+const CHECK_EXT_MAX_PLY: usize = 32;
+/// Stage B メモリ規律: 探索エンジン構造体インラインサイズおよびヒューリスティック配列合計の上限（1 MiB 未満）
+const MAX_SEARCH_ENGINE_INLINE_BYTES: usize = 1024 * 1024;
+#[cfg(test)]
+const MAX_SEARCH_HEURISTIC_BYTES: usize = 1024 * 1024;
+
+/// Check Extension の延長量（王手中かつ `depth < CHECK_EXT_MAX_DEPTH && ply < CHECK_EXT_MAX_PLY` のみ +1）
+#[inline(always)]
+const fn check_extension(in_check: bool, depth: u8, ply: usize) -> u8 {
+    if in_check && depth < CHECK_EXT_MAX_DEPTH && ply < CHECK_EXT_MAX_PLY {
+        1
+    } else {
+        0
+    }
+}
 
 /// 探索結果の詳細種別（通常完了、探索中断、定跡ヒット、詰み証明、合法手なし）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +152,7 @@ pub enum SearchEvent {
 pub(super) struct SearchContext<'a> {
     pub(super) time_mgr: &'a TimeManager,
     pub(super) stop_flag: &'a Arc<AtomicBool>,
+    pub(super) max_nodes: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -146,19 +170,49 @@ struct RootSearchSpec {
     dfpn_precheck: Option<DfpnPrecheck>,
     stop_on_mate: bool,
     emit_pv: bool,
+    advance_tt_generation: bool,
+}
+
+/// 失敗静手バッファ用の 2B パックドキー（上位: `from_or_drop` `0..88`、下位 7bit: `to_sq` `0..81`）
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct PackedQuietKey(u16);
+
+impl PackedQuietKey {
+    const EMPTY: Self = Self(0);
+
+    #[inline(always)]
+    fn pack(from_idx: usize, to_idx: usize) -> Self {
+        Self(((from_idx as u16) << 7) | (to_idx as u16))
+    }
+
+    #[inline(always)]
+    fn unpack(self) -> (usize, usize) {
+        ((self.0 >> 7) as usize, (self.0 & 0x7F) as usize)
+    }
 }
 
 pub struct SearchEngine {
     pub tt: Arc<TranspositionTable>,
     nodes: u64,
     killer_moves: [[Option<Move>; 2]; 64],
-    counter_moves: [[Option<Move>; 81]; 81],
-    pub(super) history: [[i32; 81]; 81],
+    counter_moves: CounterMoveTable,
+    pub(super) history: HistoryTable,
     pub eval_mode: crate::eval::EvalMode,
     pub max_nodes: Option<u64>,
     pub use_book: bool,
     halfkp_accumulators: Vec<crate::eval::HalfKPAccumulator>,
+    pub(super) ply_raw_moves: Vec<Vec<Move>>,
+    pub(super) ply_scored_moves: Vec<Vec<super::ordering::ScoredMove>>,
+    /// ply 別の試行済み静手バッファ（再帰スタック外、2B パックドキー × 64 手 × 64 ply = 8 KiB）
+    ply_tried_quiets: Box<[[PackedQuietKey; 64]; 64]>,
+    null_move_history_len: Option<usize>,
 }
+
+const _: () = assert!(
+    std::mem::size_of::<SearchEngine>() < MAX_SEARCH_ENGINE_INLINE_BYTES,
+    "SearchEngine inline size (including heuristic arrays) must stay strictly below 1 MiB"
+);
 
 impl SearchEngine {
     pub fn new(tt_size_mb: usize) -> Self {
@@ -175,12 +229,16 @@ impl SearchEngine {
             tt,
             nodes: 0,
             killer_moves: [[None; 2]; 64],
-            counter_moves: [[None; 81]; 81],
-            history: [[0; 81]; 81],
+            counter_moves: [[[0; 81]; FROM_OR_DROP_COUNT]; 2],
+            history: [[[0; 81]; FROM_OR_DROP_COUNT]; 2],
             eval_mode: crate::eval::EvalMode::Hce,
             max_nodes: None,
             use_book: true,
             halfkp_accumulators: vec![crate::eval::HalfKPAccumulator::empty(); 128],
+            ply_raw_moves: (0..66).map(|_| Vec::new()).collect(),
+            ply_scored_moves: (0..66).map(|_| Vec::new()).collect(),
+            ply_tried_quiets: Box::new([[PackedQuietKey::EMPTY; 64]; 64]),
+            null_move_history_len: None,
         };
         engine.reset_heuristics();
         engine
@@ -191,6 +249,11 @@ impl SearchEngine {
         self
     }
 
+    pub fn with_use_book(mut self, use_book: bool) -> Self {
+        self.use_book = use_book;
+        self
+    }
+
     /// ルート局面でのアキュムレータ初期化 (探索開始時に一度だけ全計算)
     fn init_root_accumulator(&mut self, pos: &Position) {
         if let crate::eval::EvalMode::HalfKP(ref halfkp) = self.eval_mode {
@@ -198,16 +261,15 @@ impl SearchEngine {
         }
     }
 
-    /// do_move と HalfKP アキュムレータ差分更新・undo_move を組で保証する内部遷移ヘルパー
+    /// 既に `pos.do_move(mv)` された局面上で HalfKP 差分更新・本体クロージャ実行・`undo_move` を行う共通ヘルパー
     #[inline(always)]
-    pub(super) fn with_move<R>(
+    fn run_with_applied_move<R>(
         &mut self,
         pos: &mut Position,
         mv: Move,
         next_ply: usize,
         f: impl FnOnce(&mut Self, &mut Position) -> R,
     ) -> R {
-        pos.do_move(mv);
         if let crate::eval::EvalMode::HalfKP(ref halfkp) = self.eval_mode
             && next_ply < self.halfkp_accumulators.len()
             && next_ply > 0
@@ -220,6 +282,64 @@ impl SearchEngine {
         result
     }
 
+    /// 疑似合法手に対して do_move +（枝刈り候補なら王手判定を先に行い非王手は即巻き戻し）+ 遅延合法性チェック + HalfKP 差分更新 + undo_move を組で保証する
+    /// 枝刈りまたは非合法手の場合はアキュムレータを更新せず即 undo して `None` を返す。
+    /// クロージャ引数 `gives_check_verified` は枝刈り候補を通過した王手手で `true` を渡し、LMR 側の二重王手判定を省く。
+    #[inline(always)]
+    fn with_pseudo_legal_move_guarded<R>(
+        &mut self,
+        pos: &mut Position,
+        mv: Move,
+        next_ply: usize,
+        prune_if_non_check: bool,
+        f: impl FnOnce(&mut Self, &mut Position, bool) -> R,
+    ) -> Option<R> {
+        let us = pos.side_to_move;
+        pos.do_move(mv);
+        let gives_check_verified = if prune_if_non_check {
+            if !pos.is_in_check(pos.side_to_move) {
+                pos.undo_move();
+                return None;
+            }
+            true
+        } else {
+            false
+        };
+        if !MoveGenerator::is_legal_after_do_move(pos, us, mv) {
+            pos.undo_move();
+            return None;
+        }
+        Some(
+            self.run_with_applied_move(pos, mv, next_ply, |eng, p| f(eng, p, gives_check_verified)),
+        )
+    }
+
+    /// 疑似合法手に対して do_move + 遅延合法性チェック + HalfKP 差分更新 + undo_move を組で保証する
+    /// 非合法手（自殺手・打ち歩詰め）の場合はアキュムレータを更新せず即 undo して `None` を返す。
+    #[inline(always)]
+    pub(super) fn with_pseudo_legal_move<R>(
+        &mut self,
+        pos: &mut Position,
+        mv: Move,
+        next_ply: usize,
+        f: impl FnOnce(&mut Self, &mut Position) -> R,
+    ) -> Option<R> {
+        self.with_pseudo_legal_move_guarded(pos, mv, next_ply, false, |eng, p, _| f(eng, p))
+    }
+
+    /// do_move と HalfKP アキュムレータ差分更新・undo_move を組で保証する内部遷移ヘルパー
+    #[inline(always)]
+    pub(super) fn with_move<R>(
+        &mut self,
+        pos: &mut Position,
+        mv: Move,
+        next_ply: usize,
+        f: impl FnOnce(&mut Self, &mut Position) -> R,
+    ) -> R {
+        pos.do_move(mv);
+        self.run_with_applied_move(pos, mv, next_ply, f)
+    }
+
     /// do_null_move と HalfKP アキュムレータ継承・undo_null_move を組で保証する内部遷移ヘルパー
     #[inline(always)]
     fn with_null_move<R>(
@@ -228,6 +348,10 @@ impl SearchEngine {
         next_ply: usize,
         f: impl FnOnce(&mut Self, &mut Position) -> R,
     ) -> R {
+        let prev_null_len = self.null_move_history_len;
+        if self.null_move_history_len.is_none() {
+            self.null_move_history_len = Some(pos.history.len());
+        }
         pos.do_null_move();
         if matches!(self.eval_mode, crate::eval::EvalMode::HalfKP(_))
             && next_ply < self.halfkp_accumulators.len()
@@ -237,6 +361,7 @@ impl SearchEngine {
         }
         let result = f(self, pos);
         pos.undo_null_move();
+        self.null_move_history_len = prev_null_len;
         result
     }
 
@@ -248,8 +373,11 @@ impl SearchEngine {
         ply: usize,
         ctx: &SearchContext,
     ) -> Option<i32> {
+        if ctx.stop_flag.load(Ordering::Relaxed) {
+            return Some(0);
+        }
         self.nodes += 1;
-        if let Some(max_n) = self.max_nodes
+        if let Some(max_n) = ctx.max_nodes
             && self.nodes >= max_n
         {
             ctx.stop_flag.store(true, Ordering::Relaxed);
@@ -257,14 +385,56 @@ impl SearchEngine {
         }
         if self.nodes.is_multiple_of(TIME_CHECK_INTERVAL) && ctx.time_mgr.is_time_up() {
             ctx.stop_flag.store(true, Ordering::Relaxed);
-        }
-        if ctx.stop_flag.load(Ordering::Relaxed) {
             return Some(0);
         }
         if ply >= 64 {
             return Some(self.evaluate_at_ply(pos, ply));
         }
         None
+    }
+
+    /// デバッグビルド限定: HalfKP 差分アキュムレータとフル再計算の 100% bit-exact 一致検証
+    /// `#[inline(never)]` でアウトライン化し、`negamax`/`quiescence` のスタックフレーム肥大を防ぐ。
+    #[cfg(debug_assertions)]
+    #[inline(never)]
+    fn debug_verify_halfkp_accumulator(
+        &self,
+        halfkp: &crate::eval::HalfKPEvaluator,
+        pos: &Position,
+        ply: usize,
+        diff_score: i32,
+    ) {
+        let acc = &self.halfkp_accumulators[ply];
+        debug_assert!(
+            acc.computed[0] && acc.computed[1],
+            "HalfKP incremental accumulator must be computed for both perspectives at ply {ply} (sfen={})",
+            pos.to_sfen()
+        );
+        let full_acc = halfkp.compute_accumulators_full(pos);
+        debug_assert_eq!(
+            acc.accumulation,
+            full_acc.accumulation,
+            "HalfKP incremental accumulator diverged from full recomputation at ply {ply} (sfen={})",
+            pos.to_sfen()
+        );
+        let full_score = halfkp.evaluate_with_accumulator(pos, &full_acc);
+        debug_assert_eq!(
+            diff_score,
+            full_score,
+            "HalfKP incremental evaluation diverged from full recomputation at ply {ply} (sfen={})",
+            pos.to_sfen()
+        );
+    }
+
+    /// デバッグビルド限定: 未初期化アキュムレータ検出（`evaluate_at_ply` ホットパスからアウトライン化）
+    #[cfg(debug_assertions)]
+    #[inline(never)]
+    fn debug_assert_halfkp_initialized(pos: &Position, ply: usize) {
+        debug_assert!(
+            false,
+            "HalfKP incremental accumulator was not initialized at ply {ply} (sfen={})",
+            pos.to_sfen()
+        );
     }
 
     /// ply指定による高速局面評価 (HalfKP差分アキュムレータ活用)
@@ -276,8 +446,14 @@ impl SearchEngine {
             crate::eval::EvalMode::HalfKP(halfkp) => {
                 if ply < self.halfkp_accumulators.len() && self.halfkp_accumulators[ply].computed[0]
                 {
-                    halfkp.evaluate_with_accumulator(pos, &self.halfkp_accumulators[ply])
+                    let diff_score =
+                        halfkp.evaluate_with_accumulator(pos, &self.halfkp_accumulators[ply]);
+                    #[cfg(debug_assertions)]
+                    self.debug_verify_halfkp_accumulator(halfkp, pos, ply, diff_score);
+                    diff_score
                 } else {
+                    #[cfg(debug_assertions)]
+                    Self::debug_assert_halfkp_initialized(pos, ply);
                     halfkp.evaluate(pos)
                 }
             }
@@ -293,8 +469,72 @@ impl SearchEngine {
     fn reset_heuristics(&mut self) {
         self.nodes = 0;
         self.killer_moves = [[None; 2]; 64];
-        self.counter_moves = [[None; 81]; 81];
-        self.history = [[0; 81]; 81];
+        self.counter_moves = [[[0; 81]; FROM_OR_DROP_COUNT]; 2];
+        self.history = [[[0; 81]; FROM_OR_DROP_COUNT]; 2];
+    }
+
+    /// 新しいルート探索開始時のヒューリスティック更新（History 減衰・ply 局所 Killer 消去・Countermove 引き継ぎ）
+    fn prepare_heuristics_for_new_search(&mut self) {
+        self.killer_moves = [[None; 2]; 64];
+        for color_tbl in &mut self.history {
+            for row in color_tbl.iter_mut() {
+                for cell in row.iter_mut() {
+                    *cell /= 2;
+                }
+            }
+        }
+    }
+
+    /// 静手（非捕獲・非成り、駒打ち含む）によるベータカット時の Killer / Countermove / History Gravity + Malus 更新
+    #[inline]
+    fn update_quiet_cutoff_heuristics(
+        &mut self,
+        us: Color,
+        ply: usize,
+        depth: u8,
+        cutoff_mv: Move,
+        counter_prev_mv: Option<Move>,
+        tried_quiet_count: usize,
+    ) {
+        if ply < 64 && self.killer_moves[ply][0] != Some(cutoff_mv) {
+            self.killer_moves[ply][1] = self.killer_moves[ply][0];
+            self.killer_moves[ply][0] = Some(cutoff_mv);
+        }
+        if let Some(pm) = counter_prev_mv {
+            self.record_counter_move(us, pm, cutoff_mv);
+        }
+        let bonus = history_bonus(depth);
+        let color_hist = &mut self.history[us.index()];
+        if let Some(from_idx) = move_from_or_drop_index(cutoff_mv) {
+            apply_history_gravity(&mut color_hist[from_idx][cutoff_mv.to().index()], bonus);
+        }
+        if ply < 64 {
+            for &key in &self.ply_tried_quiets[ply][..tried_quiet_count] {
+                let (from_idx, to_idx) = key.unpack();
+                apply_history_gravity(&mut color_hist[from_idx][to_idx], -bonus);
+            }
+        }
+    }
+
+    #[inline]
+    fn probe_counter_move(&self, us: Color, prev_mv: Move) -> Option<Move> {
+        let from_idx = move_from_or_drop_index(prev_mv)?;
+        Move::from_u16(self.counter_moves[us.index()][from_idx][prev_mv.to().index()])
+    }
+
+    #[inline(always)]
+    fn probe_history(&self, us: Color, mv: Move) -> i16 {
+        match move_from_or_drop_index(mv) {
+            Some(from_idx) => self.history[us.index()][from_idx][mv.to().index()],
+            None => 0,
+        }
+    }
+
+    #[inline]
+    fn record_counter_move(&mut self, us: Color, prev_mv: Move, reply: Move) {
+        if let Some(from_idx) = move_from_or_drop_index(prev_mv) {
+            self.counter_moves[us.index()][from_idx][prev_mv.to().index()] = reply.as_u16();
+        }
     }
 
     pub fn clear(&mut self) {
@@ -320,6 +560,7 @@ impl SearchEngine {
         let ctx = SearchContext {
             time_mgr: &time_mgr,
             stop_flag: &stop_flag,
+            max_nodes: self.max_nodes,
         };
         let spec = RootSearchSpec {
             start_depth: 1,
@@ -333,6 +574,7 @@ impl SearchEngine {
             }),
             stop_on_mate: true,
             emit_pv: false,
+            advance_tt_generation: true,
         };
         self.run_root_search(pos, &spec, &ctx, |_| {})
     }
@@ -355,18 +597,20 @@ impl SearchEngine {
         temperature: f32,
         rng_seed: u64,
     ) -> (Option<Move>, i32) {
-        // 1. 詰み探索 (df-pn Solver) の即時判定
+        // 1. 詰み探索 (df-pn Solver) の即時判定（玉周辺ガード付きで序盤の無駄探索を防止）
         if let Some(mv) = Self::probe_dfpn_mate(
             pos,
             DfpnPrecheck {
                 max_nodes: 20_000,
-                require_near_king_guard: false,
+                require_near_king_guard: true,
             },
+            None,
+            None,
         ) {
             return (Some(mv), MATE_SCORE - 1);
         }
 
-        let legal_moves = MoveGenerator::generate_legal_moves(pos);
+        let mut legal_moves = MoveGenerator::generate_legal_moves(pos);
         if legal_moves.is_empty() {
             return (None, -MATE_SCORE);
         }
@@ -377,6 +621,8 @@ impl SearchEngine {
 
         self.nodes = 0;
         self.init_root_accumulator(pos);
+        self.tt.new_search();
+        self.prepare_heuristics_for_new_search();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let tc = TimeControl {
             infinite: true,
@@ -386,21 +632,29 @@ impl SearchEngine {
         let ctx = SearchContext {
             time_mgr: &time_mgr,
             stop_flag: &stop_flag,
+            max_nodes: self.max_nodes,
         };
 
-        // 各合法手を探索して評価値を取得
+        // 良い手から先に探索し、最善手より 350cp 超劣る大悪手を下界カットオフで高速枝刈り
+        self.order_root_moves(pos, &mut legal_moves);
         let child_depth = target_depth.saturating_sub(1);
         let mut scored_moves: Vec<(Move, i32)> = Vec::with_capacity(legal_moves.len());
+        let mut best_score = -INF;
 
         for &mv in &legal_moves {
+            let lower_bound = if best_score > -INF + 400 {
+                best_score - 351
+            } else {
+                -INF
+            };
             let score = self.with_move(pos, mv, 1, |eng, p| {
-                -eng.negamax(p, child_depth, -INF, INF, 1, true, &ctx)
+                -eng.negamax(p, child_depth, -INF, -lower_bound, 1, true, &ctx)
             });
+            if score > best_score {
+                best_score = score;
+            }
             scored_moves.push((mv, score));
         }
-
-        // 最善スコアの検出
-        let best_score = scored_moves.iter().map(|(_, s)| *s).max().unwrap_or(-INF);
 
         // 詰みスコアがある場合は最善手を即採用
         if best_score >= MATE_SCORE - 200
@@ -446,6 +700,42 @@ impl SearchEngine {
         (best_entry.map(|(m, _)| m), best_score)
     }
 
+    #[inline]
+    fn effective_max_nodes(&self, tc: &TimeControl) -> Option<u64> {
+        match (self.max_nodes, tc.nodes.map(|n| n.max(1))) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    #[inline]
+    fn effective_max_depth(tc: &TimeControl) -> u8 {
+        tc.depth
+            .map_or(MAX_TIMED_DEPTH, |d| d.clamp(1, MAX_TIMED_DEPTH))
+    }
+
+    fn timed_search_spec(&self, tc: &TimeControl, emit_pv: bool) -> RootSearchSpec {
+        let dfpn_precheck = if tc.has_search_limit() {
+            None
+        } else {
+            Some(DfpnPrecheck {
+                max_nodes: 50_000,
+                require_near_king_guard: false,
+            })
+        };
+        RootSearchSpec {
+            start_depth: 1,
+            max_depth: Self::effective_max_depth(tc),
+            use_aspiration: true,
+            check_time_budget: true,
+            check_book: self.use_book,
+            dfpn_precheck,
+            stop_on_mate: true,
+            emit_pv,
+            advance_tt_generation: true,
+        }
+    }
+
     /// 時間制御付きの反復深化探索（進捗イベントをアダプタへ通知）
     pub fn search_with_events(
         &mut self,
@@ -458,20 +748,9 @@ impl SearchEngine {
         let ctx = SearchContext {
             time_mgr: &time_mgr,
             stop_flag: &stop_flag,
+            max_nodes: self.effective_max_nodes(tc),
         };
-        let spec = RootSearchSpec {
-            start_depth: 1,
-            max_depth: MAX_TIMED_DEPTH,
-            use_aspiration: true,
-            check_time_budget: true,
-            check_book: self.use_book,
-            dfpn_precheck: Some(DfpnPrecheck {
-                max_nodes: 50_000,
-                require_near_king_guard: false,
-            }),
-            stop_on_mate: true,
-            emit_pv: true,
-        };
+        let spec = self.timed_search_spec(tc, true);
         self.run_root_search(pos, &spec, &ctx, on_event)
     }
 
@@ -486,20 +765,9 @@ impl SearchEngine {
         let ctx = SearchContext {
             time_mgr: &time_mgr,
             stop_flag: &stop_flag,
+            max_nodes: self.effective_max_nodes(tc),
         };
-        let spec = RootSearchSpec {
-            start_depth: 1,
-            max_depth: MAX_TIMED_DEPTH,
-            use_aspiration: true,
-            check_time_budget: true,
-            check_book: self.use_book,
-            dfpn_precheck: Some(DfpnPrecheck {
-                max_nodes: 50_000,
-                require_near_king_guard: false,
-            }),
-            stop_on_mate: true,
-            emit_pv: false,
-        };
+        let spec = self.timed_search_spec(tc, false);
         self.run_root_search(pos, &spec, &ctx, |_| {}).best_move()
     }
 
@@ -516,16 +784,20 @@ impl SearchEngine {
         let ctx = SearchContext {
             time_mgr: &time_mgr,
             stop_flag: &stop_flag,
+            max_nodes: self.effective_max_nodes(tc),
         };
+        let max_depth = Self::effective_max_depth(tc);
+        let start_depth = ((thread_id % 2) as u8 + 1).min(max_depth);
         let spec = RootSearchSpec {
-            start_depth: (thread_id % 2) as u8 + 1,
-            max_depth: MAX_TIMED_DEPTH,
+            start_depth,
+            max_depth,
             use_aspiration: false,
             check_time_budget: true,
             check_book: false,
             dfpn_precheck: None,
             stop_on_mate: false,
             emit_pv: false,
+            advance_tt_generation: false,
         };
         let _ = self.run_root_search(pos, &spec, &ctx, |_| {});
     }
@@ -553,9 +825,14 @@ impl SearchEngine {
             }
         }
 
-        // 2. df-pn 詰み探索の事前チェック
+        // 2. df-pn 詰み探索の事前チェック（時間制限・停止フラグを厳守し単独タイムアウトを防止）
         if let Some(precheck) = spec.dfpn_precheck
-            && let Some(mv) = Self::probe_dfpn_mate(pos, precheck)
+            && let Some(mv) = Self::probe_dfpn_mate(
+                pos,
+                precheck,
+                Some(ctx.stop_flag.as_ref()),
+                ctx.time_mgr.dfpn_deadline(),
+            )
         {
             on_event(SearchEvent::MateFound(mv));
             return SearchOutcome::MateProven {
@@ -572,8 +849,19 @@ impl SearchEngine {
             return SearchOutcome::NoLegalMoves;
         }
 
+        if spec.advance_tt_generation {
+            self.tt.new_search();
+        }
+        self.prepare_heuristics_for_new_search();
+
+        let root_eval = self.evaluate_at_ply(pos, 0);
+        let root_static_eval = if pos.is_in_check(pos.side_to_move) {
+            None
+        } else {
+            Some(root_eval)
+        };
         let mut best_move = root_moves[0];
-        let mut best_score = self.evaluate_at_ply(pos, 0);
+        let mut best_score = root_eval;
         let mut completed_depth = 0u8;
         let mut aborted_mid_iteration = false;
 
@@ -606,14 +894,33 @@ impl SearchEngine {
                 let mut current_alpha = alpha;
                 let mut loop_best_move = None;
 
-                for &mv in &root_moves {
+                for (move_idx, &mv) in root_moves.iter().enumerate() {
                     if ctx.stop_flag.load(Ordering::Relaxed) {
                         aborted_mid_iteration = true;
                         break 'deepening;
                     }
 
                     let score = self.with_move(pos, mv, 1, |eng, p| {
-                        -eng.negamax(p, depth - 1, -beta, -current_alpha, 1, true, ctx)
+                        if move_idx == 0 {
+                            -eng.negamax(p, depth - 1, -beta, -current_alpha, 1, true, ctx)
+                        } else {
+                            let mut s = -eng.negamax(
+                                p,
+                                depth - 1,
+                                -current_alpha - 1,
+                                -current_alpha,
+                                1,
+                                true,
+                                ctx,
+                            );
+                            if ctx.stop_flag.load(Ordering::Relaxed) {
+                                return 0;
+                            }
+                            if s > current_alpha && s < beta {
+                                s = -eng.negamax(p, depth - 1, -beta, -current_alpha, 1, true, ctx);
+                            }
+                            s
+                        }
                     });
 
                     // 中断した深さの結果は採用せず、ルートTTにも保存しない。
@@ -627,6 +934,9 @@ impl SearchEngine {
                         loop_best_move = Some(mv);
                     }
                     if current_alpha >= beta {
+                        if move_idx > 0 {
+                            root_moves[..=move_idx].rotate_right(1);
+                        }
                         break;
                     }
                 }
@@ -654,6 +964,7 @@ impl SearchEngine {
                     pos.hash,
                     depth,
                     Self::score_to_tt(best_score, 0),
+                    root_static_eval,
                     NodeType::Exact,
                     Some(best_move),
                 );
@@ -700,10 +1011,7 @@ impl SearchEngine {
     fn order_root_moves(&self, pos: &Position, root_moves: &mut [Move]) {
         let tt_move = self.tt.probe(pos.hash).and_then(|e| e.best_move);
         let prev_mv = pos.history.last().map(|rec| rec.mv);
-        let counter_mv = prev_mv.and_then(|pm| {
-            pm.from()
-                .and_then(|from_sq| self.counter_moves[from_sq.index()][pm.to().index()])
-        });
+        let counter_mv = prev_mv.and_then(|pm| self.probe_counter_move(pos.side_to_move, pm));
         MoveOrderer::order_moves(
             root_moves,
             pos,
@@ -714,7 +1022,18 @@ impl SearchEngine {
         );
     }
 
-    fn probe_dfpn_mate(pos: &mut Position, precheck: DfpnPrecheck) -> Option<Move> {
+    fn probe_dfpn_mate(
+        pos: &mut Position,
+        precheck: DfpnPrecheck,
+        stop_flag: Option<&AtomicBool>,
+        deadline: Option<std::time::Instant>,
+    ) -> Option<Move> {
+        if stop_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
+        {
+            return None;
+        }
+
         if precheck.require_near_king_guard {
             let us = pos.side_to_move;
             let opp = us.opposite();
@@ -738,10 +1057,12 @@ impl SearchEngine {
             {
                 return None;
             }
+        } else if MoveGenerator::generate_checks(pos).is_empty() {
+            return None;
         }
 
         let mut dfpn = super::dfpn::DfpnSolver::new(precheck.max_nodes);
-        let (is_mate, mate_move) = dfpn.solve(pos);
+        let (is_mate, mate_move) = dfpn.solve_with_limit(pos, stop_flag, deadline);
         if is_mate { mate_move } else { None }
     }
 
@@ -767,6 +1088,69 @@ impl SearchEngine {
         }
     }
 
+    /// 4 回千日手の評価（連続王手の千日手は王手側の反則負け、通常千日手は引き分け 0）
+    /// 稀な千日手ノードでのみ呼ばれるため `#[inline(never)]` で `negamax` スタックフレーム肥大を防ぐ。
+    #[inline(never)]
+    fn evaluate_repetition(&self, pos: &Position, ply: usize) -> i32 {
+        if pos.hash_history.len() != pos.history.len() + 1
+            || pos.hash_history.last() != Some(&pos.hash)
+        {
+            return 0;
+        }
+        let last_idx = pos.hash_history.len() - 1;
+        let Some(first_idx) = pos.hash_history.iter().position(|&h| h == pos.hash) else {
+            return 0;
+        };
+        if first_idx >= last_idx {
+            return 0;
+        }
+        if self
+            .null_move_history_len
+            .is_some_and(|null_len| first_idx < null_len)
+        {
+            return 0;
+        }
+
+        let mut scratch = pos.clone();
+        let mut black_moved = false;
+        let mut black_all_checks = true;
+        let mut white_moved = false;
+        let mut white_all_checks = true;
+
+        for _ in (first_idx + 1)..=last_idx {
+            let gave_check = scratch.is_in_check(scratch.side_to_move);
+            match scratch.side_to_move.opposite() {
+                crate::types::Color::Black => {
+                    black_moved = true;
+                    if !gave_check {
+                        black_all_checks = false;
+                    }
+                }
+                crate::types::Color::White => {
+                    white_moved = true;
+                    if !gave_check {
+                        white_all_checks = false;
+                    }
+                }
+            }
+            scratch.undo_move();
+        }
+
+        let black_perpetual = black_moved && black_all_checks;
+        let white_perpetual = white_moved && white_all_checks;
+        let checking_side = match (black_perpetual, white_perpetual) {
+            (true, false) => Some(crate::types::Color::Black),
+            (false, true) => Some(crate::types::Color::White),
+            _ => None,
+        };
+
+        match checking_side {
+            Some(side) if side == pos.side_to_move => -MATE_SCORE + (ply as i32),
+            Some(_) => MATE_SCORE - (ply as i32),
+            None => 0,
+        }
+    }
+
     /// Negamax + Alpha-Beta探索 (Null Move, LMR, Check Extension)
     #[allow(clippy::too_many_arguments)]
     fn negamax(
@@ -783,30 +1167,32 @@ impl SearchEngine {
             return early_score;
         }
 
-        // 千日手判定
+        // 千日手判定（通常千日手は 0、連続王手の千日手は王手側の反則負け）
         if pos.repetition_count() >= 4 {
-            return 0; // 引き分けスコア
+            return self.evaluate_repetition(pos, ply);
         }
 
         let in_check = pos.is_in_check(pos.side_to_move);
 
         // Check Extension (王手延長: 王手がかかっているときは深さを維持、ただし手数・深さ制限)
-        if in_check && depth < 20 && ply < 32 {
-            depth += 1;
-        }
+        depth += check_extension(in_check, depth, ply);
 
         // 葉ノード判定: 静止探索へ
         if depth == 0 {
             return super::qsearch::quiescence(self, pos, alpha, beta, ply, ctx);
         }
 
+        let is_pv = beta - alpha > 1;
         let orig_alpha = alpha;
 
-        // 置換表プローブ
+        // 置換表プローブ（PV ノードではカットオフを抑制し、tt_move と static_eval キャッシュのみ参照）
         let mut tt_move = None;
+        let mut tt_static_eval = None;
         if let Some(entry) = self.tt.probe(pos.hash) {
-            let tt_score = Self::score_from_tt(entry.score, ply);
-            if entry.depth >= depth {
+            tt_move = entry.best_move;
+            tt_static_eval = entry.static_eval;
+            if !is_pv && entry.depth >= depth {
+                let tt_score = Self::score_from_tt(entry.score, ply);
                 match entry.node_type {
                     NodeType::Exact => return tt_score,
                     NodeType::LowerBound => {
@@ -821,7 +1207,6 @@ impl SearchEngine {
                     }
                 }
             }
-            tt_move = entry.best_move;
         }
 
         // Null Move Pruning (パス枝刈り: R = 2)
@@ -847,125 +1232,134 @@ impl SearchEngine {
             }
         }
 
-        // 静的評価値の事前計算 (王手がかかっていない場合)
-        let static_eval = if !in_check {
+        // 静的評価値の取得（非王手ノードで TT キャッシュが有効なら再評価を省略、未キャッシュ時は必要深さのみ計算）
+        let static_eval = if in_check {
+            None
+        } else if let Some(cached) = tt_static_eval {
+            Some(cached)
+        } else if depth <= 2 {
             Some(self.evaluate_at_ply(pos, ply))
         } else {
             None
         };
 
-        // Reverse Futility Pruning (深さ1〜2で静的評価値が十分に高い場合はベータカット)
-        if !in_check
-            && depth <= 2
-            && beta < MATE_SCORE - 200
-            && let Some(eval) = static_eval
-        {
-            let margin = (depth as i32) * REVERSE_FUTILITY_MARGIN;
-            if eval - margin >= beta {
-                return beta;
-            }
+        // Reverse Futility Pruning (非PV・非王手・非詰み域の深さ1〜2で静的評価値が十分に高い場合はベータカット)
+        if can_reverse_futility_prune(depth, is_pv, in_check, beta, static_eval) {
+            return beta;
         }
 
-        let mut moves = MoveGenerator::generate_legal_moves(pos);
-        if moves.is_empty() {
-            if in_check {
-                return -MATE_SCORE + (ply as i32);
-            } else {
-                return 0;
-            }
-        }
+        // ply 別再利用バッファへ疑似合法手生成 + キャッシュ済み SEE スコアリング（スタック極小・ゼロ再アロケーション）
+        MoveGenerator::generate_pseudo_legal_moves_into(pos, &mut self.ply_raw_moves[ply]);
 
-        // オーダリング
         let killer = if ply < 64 {
             self.killer_moves[ply]
         } else {
             [None, None]
         };
-        let prev_rec = pos.history.last().copied();
-        let prev_mv = prev_rec.map(|rec| rec.mv);
-        let counter_mv = prev_mv.and_then(|pm| {
-            pm.from()
-                .and_then(|from_sq| self.counter_moves[from_sq.index()][pm.to().index()])
-        });
-        MoveOrderer::order_moves(
-            &mut moves,
+        let prev_mv = pos.history.last().map(|rec| rec.mv);
+        let counter_prev_mv = if allow_null { prev_mv } else { None };
+        let counter_mv =
+            counter_prev_mv.and_then(|pm| self.probe_counter_move(pos.side_to_move, pm));
+        MoveOrderer::score_into(
+            &self.ply_raw_moves[ply],
+            &mut self.ply_scored_moves[ply],
             pos,
             tt_move,
             &killer,
             counter_mv,
             Some(&self.history),
         );
+        let move_len = self.ply_scored_moves[ply].len();
+        let mut tried_quiet_count = 0usize;
 
         let mut best_move = None;
         let mut best_score = -INF;
-        let mut move_count = 0;
+        let mut legal_move_count = 0usize;
+        let us = pos.side_to_move;
+        let pruning_node = MovePruningNode::new(depth, is_pv, in_check, alpha, static_eval);
 
-        for mv in moves {
-            move_count += 1;
+        for idx in 0..move_len {
+            let scored = MoveOrderer::pick_best(&mut self.ply_scored_moves[ply], idx);
+            let mv = scored.mv;
             let is_capture = pos.board[mv.to().index()].is_some();
-            let is_tactical = mv.is_promote()
-                || is_capture
-                || (mv.is_drop() && mv.to().is_promoted_zone(pos.side_to_move));
+            let is_quiet = !is_capture && !mv.is_promote();
+            let is_tactical =
+                mv.is_promote() || is_capture || (mv.is_drop() && mv.to().is_promoted_zone(us));
 
-            // SEE Pruning (深さ2以下の静かな手または駒取りで、明らかな大損をスキップ)
-            if depth <= 2 && !in_check && move_count > 1 {
-                let see_val = super::see::SEE::evaluate(pos, mv);
-                if see_val < -(depth as i32 * REVERSE_FUTILITY_MARGIN) {
-                    continue;
-                }
-            }
-
-            // Futility Pruning (深さ1の静かな手で追いつかない場合スキップ)
-            if depth == 1
-                && !in_check
-                && !is_tactical
-                && move_count > 1
-                && let Some(eval) = static_eval
-                && eval + FUTILITY_MARGIN <= alpha
-            {
+            // 前方枝刈り候補判定（SEE / Futility / 単純 LMP）:
+            // 非PV・非王手・非詰み域・legal_move_count >= 1 の候補は、幾何学的に王手不可能なら do_move せず即スキップし、
+            // 王手候補手のみ do_move 後に正確な is_in_check を確認して非王手なら即巻き戻し（王手手保護）
+            let prune_if_non_check = pruning_node.is_non_check_prune_candidate(MovePruningInput {
+                legal_move_count,
+                best_score,
+                is_capture,
+                is_quiet,
+                is_tactical,
+                see: scored.see,
+            });
+            if prune_if_non_check && !may_give_check(pos, mv) {
                 continue;
             }
 
-            // Recapture Extension (直前の相手の駒取りマスに対する取り返し手は探索深さを延長)
-            let is_recapture = if let Some(pr) = prev_rec {
-                pr.captured.is_some() && is_capture && mv.to() == pr.mv.to()
-            } else {
-                false
+            let next_move_num = legal_move_count + 1;
+            let is_pv_move = next_move_num == 1;
+            let new_depth = depth - 1;
+
+            let Some(score) = self.with_pseudo_legal_move_guarded(
+                pos,
+                mv,
+                ply + 1,
+                prune_if_non_check,
+                |eng, p, gives_check_verified| {
+                    if is_pv_move {
+                        -eng.negamax(p, new_depth, -beta, -alpha, ply + 1, true, ctx)
+                    } else {
+                        let mut search_depth = new_depth;
+                        if depth >= LMR_MIN_DEPTH
+                            && next_move_num >= LMR_MIN_MOVE_NUM
+                            && is_quiet
+                            && !in_check
+                        {
+                            let gives_check = gives_check_verified || p.is_in_check(p.side_to_move);
+                            let is_killer_or_counter = killer[0] == Some(mv)
+                                || killer[1] == Some(mv)
+                                || counter_mv == Some(mv);
+                            let quiet_history = eng.probe_history(us, mv);
+                            let reduction = lmr_reduction(LmrInput {
+                                depth,
+                                move_num: next_move_num,
+                                new_depth,
+                                is_pv,
+                                gives_check,
+                                is_killer_or_counter,
+                                history_score: quiet_history,
+                            });
+                            search_depth = new_depth - reduction;
+                        }
+
+                        let mut s =
+                            -eng.negamax(p, search_depth, -alpha - 1, -alpha, ply + 1, true, ctx);
+                        if ctx.stop_flag.load(Ordering::Relaxed) {
+                            return 0;
+                        }
+
+                        if s > alpha && search_depth < new_depth {
+                            s = -eng.negamax(p, new_depth, -alpha - 1, -alpha, ply + 1, true, ctx);
+                            if ctx.stop_flag.load(Ordering::Relaxed) {
+                                return 0;
+                            }
+                        }
+
+                        if s > alpha && s < beta {
+                            s = -eng.negamax(p, new_depth, -beta, -alpha, ply + 1, true, ctx);
+                        }
+                        s
+                    }
+                },
+            ) else {
+                continue;
             };
-
-            let is_pv_move = move_count == 1;
-            let ext = if is_recapture && depth <= 6 { 1 } else { 0 };
-
-            let score = self.with_move(pos, mv, ply + 1, |eng, p| {
-                if is_pv_move {
-                    -eng.negamax(p, depth - 1 + ext, -beta, -alpha, ply + 1, true, ctx)
-                } else {
-                    let mut search_depth = depth - 1 + ext;
-                    if depth >= 3 && move_count >= 4 && !is_tactical && !in_check {
-                        search_depth = search_depth.saturating_sub(1);
-                    }
-
-                    let mut s =
-                        -eng.negamax(p, search_depth, -alpha - 1, -alpha, ply + 1, true, ctx);
-
-                    if s > alpha && search_depth < depth - 1 + ext {
-                        s = -eng.negamax(
-                            p,
-                            depth - 1 + ext,
-                            -alpha - 1,
-                            -alpha,
-                            ply + 1,
-                            true,
-                            ctx,
-                        );
-                    }
-
-                    if s > alpha && s < beta {
-                        s = -eng.negamax(p, depth - 1 + ext, -beta, -alpha, ply + 1, true, ctx);
-                    }
-                    s
-                }
-            });
+            legal_move_count = next_move_num;
 
             if ctx.stop_flag.load(Ordering::Relaxed) {
                 return 0;
@@ -981,26 +1375,35 @@ impl SearchEngine {
             }
 
             if alpha >= beta {
-                if ply < 64 && !mv.is_drop() && pos.board[mv.to().index()].is_none() {
-                    if self.killer_moves[ply][0] != Some(mv) {
-                        self.killer_moves[ply][1] = self.killer_moves[ply][0];
-                        self.killer_moves[ply][0] = Some(mv);
-                    }
-                    if let Some(pm) = prev_mv
-                        && let Some(p_from) = pm.from()
-                    {
-                        self.counter_moves[p_from.index()][pm.to().index()] = Some(mv);
-                    }
-                    if let Some(from_sq) = mv.from() {
-                        let d = depth as i32;
-                        self.history[from_sq.index()][mv.to().index()] += d * d;
-                    }
+                if is_quiet {
+                    self.update_quiet_cutoff_heuristics(
+                        pos.side_to_move,
+                        ply,
+                        depth,
+                        mv,
+                        counter_prev_mv,
+                        tried_quiet_count,
+                    );
                 }
                 break;
             }
+            if is_quiet
+                && ply < 64
+                && tried_quiet_count < 64
+                && let Some(from_idx) = move_from_or_drop_index(mv)
+            {
+                self.ply_tried_quiets[ply][tried_quiet_count] =
+                    PackedQuietKey::pack(from_idx, mv.to().index());
+                tried_quiet_count += 1;
+            }
         }
 
-        // 置換表への保存
+        // 将棋規則: 合法手が 0 の場合は王手の有無を問わず負け（ステイルメイト引き分けなし）
+        if legal_move_count == 0 {
+            return -MATE_SCORE + (ply as i32);
+        }
+
+        // 置換表への保存（UpperBound では best_move を None として渡し、TT 側の既存 best_move 保持を活かす）
         let node_type = if best_score >= beta {
             NodeType::LowerBound
         } else if best_score > orig_alpha {
@@ -1008,13 +1411,19 @@ impl SearchEngine {
         } else {
             NodeType::UpperBound
         };
+        let tt_best_move = if node_type == NodeType::UpperBound {
+            None
+        } else {
+            best_move
+        };
 
         self.tt.store(
             pos.hash,
             depth,
             Self::score_to_tt(best_score, ply),
+            static_eval,
             node_type,
-            best_move,
+            tt_best_move,
         );
 
         best_score
@@ -1056,6 +1465,42 @@ impl SearchEngine {
         }
 
         pv
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_nonzero_history(&self) -> bool {
+        self.history
+            .iter()
+            .any(|c| c.iter().any(|r| r.iter().any(|&v| v != 0)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_nonzero_counter_moves(&self) -> bool {
+        self.counter_moves
+            .iter()
+            .any(|c| c.iter().any(|r| r.iter().any(|&v| v != 0)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_entry(&self, color: Color, mv: Move) -> i16 {
+        let from_idx = move_from_or_drop_index(mv).expect("move must have valid origin index");
+        self.history[color.index()][from_idx][mv.to().index()]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_history_entry(&mut self, color: Color, mv: Move, val: i16) {
+        let from_idx = move_from_or_drop_index(mv).expect("move must have valid origin index");
+        self.history[color.index()][from_idx][mv.to().index()] = val;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn counter_move_entry(&self, color: Color, prev_mv: Move) -> Option<Move> {
+        self.probe_counter_move(color, prev_mv)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_counter_move_entry(&mut self, color: Color, prev_mv: Move, reply: Move) {
+        self.record_counter_move(color, prev_mv, reply);
     }
 }
 
@@ -1116,6 +1561,68 @@ mod tests {
             });
         });
         assert_eq!(pos.to_sfen(), Position::startpos().to_sfen());
+
+        // Verify with_pseudo_legal_move rejects a pinned-piece illegal move without corrupting position or accumulator
+        let mut pinned_pos = Position::from_sfen("4k4/4r4/9/9/4G4/4K4/9/9/9 b - 1").unwrap();
+        let orig_sfen = pinned_pos.to_sfen();
+        engine.init_root_accumulator(&pinned_pos);
+        let root_eval_before = engine.evaluate_at_ply(&pinned_pos, 0);
+        // Moving Gold 5e -> 4e exposes Black King on 5f to White Rook on 5b (illegal!)
+        let illegal_mv = Move::from_usi("5e4e").unwrap();
+        let rejected = engine.with_pseudo_legal_move(&mut pinned_pos, illegal_mv, 1, |_, _| 1);
+        assert!(rejected.is_none());
+        assert_eq!(pinned_pos.to_sfen(), orig_sfen);
+        assert_eq!(engine.evaluate_at_ply(&pinned_pos, 0), root_eval_before);
+        // Moving Gold 5e -> 5d along the pin file is legal and keeps HalfKP accumulator exact
+        let legal_mv = Move::from_usi("5e5d").unwrap();
+        let accepted = engine.with_pseudo_legal_move(&mut pinned_pos, legal_mv, 1, |eng, p| {
+            assert_eq!(eng.evaluate_at_ply(p, 1), eval.evaluate(p));
+            42
+        });
+        assert_eq!(accepted, Some(42));
+        assert_eq!(pinned_pos.to_sfen(), orig_sfen);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "HalfKP incremental")]
+    fn evaluate_at_ply_panics_in_debug_when_halfkp_accumulator_diverges() {
+        let mut eval_inst = HalfKPEvaluator::new();
+        eval_inst.output_weights[0] = 64;
+        eval_inst.output_bias = 100;
+
+        let eval = Arc::new(eval_inst);
+        let mut engine = SearchEngine::new(1).with_eval_mode(EvalMode::HalfKP(eval));
+        let pos = Position::startpos();
+        engine.init_root_accumulator(&pos);
+
+        // Intentionally corrupt the incremental accumulator to confirm the debug assertion fires.
+        engine.halfkp_accumulators[0].accumulation[0][0] += 1;
+        let _ = engine.evaluate_at_ply(&pos, 0);
+    }
+
+    #[test]
+    fn search_engine_heuristic_arrays_stay_within_memory_budget() {
+        let engine = SearchEngine::new(1);
+        // ヒューリスティック配列（インラインおよびヒープ確保分を追加する際はここへ合算する）
+        let heuristic_bytes = std::mem::size_of_val(&engine.killer_moves)
+            + std::mem::size_of_val(&engine.counter_moves)
+            + std::mem::size_of_val(&engine.history)
+            + crate::search::lmr::lmr_table_bytes();
+        let ply_scratch_bytes = engine.ply_raw_moves.capacity() * std::mem::size_of::<Vec<Move>>()
+            + engine.ply_scored_moves.capacity()
+                * std::mem::size_of::<Vec<crate::search::ordering::ScoredMove>>()
+            + std::mem::size_of_val(&*engine.ply_tried_quiets);
+        assert!(
+            heuristic_bytes + ply_scratch_bytes < MAX_SEARCH_HEURISTIC_BYTES,
+            "SearchEngine heuristic + scratch tables ({} B) must stay below 1 MiB",
+            heuristic_bytes + ply_scratch_bytes
+        );
+        assert!(
+            std::mem::size_of::<SearchEngine>() < MAX_SEARCH_ENGINE_INLINE_BYTES,
+            "SearchEngine inline size ({} B) must stay below 1 MiB",
+            std::mem::size_of::<SearchEngine>()
+        );
     }
 
     #[test]
@@ -1156,5 +1663,599 @@ mod tests {
         );
         assert!(!matches!(out2, SearchOutcome::Book { .. }));
         assert!(saw_iter || matches!(out2, SearchOutcome::Aborted { .. }));
+    }
+
+    #[test]
+    fn quiet_drop_cutoff_records_killer_countermove_and_applies_malus_to_failed_quiets() {
+        let mut pos = Position::from_sfen(
+            "lnsg3nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b Pp 35",
+        )
+        .unwrap();
+        let mut engine = SearchEngine::new(4).with_use_book(false);
+        let outcome = engine.search_fixed_depth_outcome(&mut pos, 4);
+        assert!(outcome.best_move().is_some());
+
+        let has_drop_history = engine.history.iter().any(|color_tbl| {
+            color_tbl[81..FROM_OR_DROP_COUNT]
+                .iter()
+                .any(|row| row.iter().any(|&v| v != 0))
+        });
+        assert!(
+            has_drop_history,
+            "search with pieces in hand must populate drop-move history slots (81..88)"
+        );
+
+        let has_negative_malus = engine
+            .history
+            .iter()
+            .any(|color_tbl| color_tbl.iter().any(|row| row.iter().any(|&v| v < 0)));
+        assert!(
+            has_negative_malus,
+            "failed quiet moves prior to a quiet beta cutoff must receive negative Malus"
+        );
+
+        // 決定論的チェック: 駒打ち静手がベータカットを起こす局面で Killer・Countermove・History すべてに記録され、
+        // 先に試行した静手が Malus（負値）を受け取ること
+        // 直前の相手手（駒打ち）を履歴に積んでおく
+        let mut drop_pos_with_prev = Position::from_sfen("4k4/9/4P4/9/9/9/9/9/4K4 w Gp 1").unwrap();
+        let opp_drop = Move::from_usi("P*1g").unwrap();
+        drop_pos_with_prev.do_move(opp_drop);
+        assert_eq!(drop_pos_with_prev.side_to_move, Color::Black);
+
+        let mut det_engine = SearchEngine::new(1).with_use_book(false);
+        // 弱い静手 5i4i に高履歴を与えて最初に試させ（失敗静手）、次に G*5b（頭金で即勝ち・非捕獲駒打ち）でカットを起こす
+        let failed_quiet = Move::from_usi("5i4i").unwrap();
+        let winning_drop = Move::from_usi("G*5b").unwrap();
+        let failed_idx = move_from_or_drop_index(failed_quiet).unwrap();
+        let win_idx = move_from_or_drop_index(winning_drop).unwrap();
+        det_engine.history[Color::Black.index()][failed_idx][failed_quiet.to().index()] = 4_000;
+        det_engine.history[Color::Black.index()][win_idx][winning_drop.to().index()] = 2_000;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let tc = TimeControl {
+            infinite: true,
+            ..Default::default()
+        };
+        let time_mgr = TimeManager::new(&tc, drop_pos_with_prev.side_to_move);
+        let ctx = SearchContext {
+            time_mgr: &time_mgr,
+            stop_flag: &stop_flag,
+            max_nodes: None,
+        };
+        // ply=1 で狭いウィンドウ (beta = 500) で探索すると 5i4i が失敗し、G*5b が駒打ち静手ベータカットを起こす
+        let score = det_engine.negamax(&mut drop_pos_with_prev, 2, 499, 500, 1, false, &ctx);
+        assert!(score >= 500, "G*5b must cause beta cutoff (got {score})");
+        assert_eq!(
+            det_engine.killer_moves[1][0],
+            Some(winning_drop),
+            "quiet drop cutoff move must be recorded in killer_moves"
+        );
+        assert!(
+            det_engine.history[Color::Black.index()][win_idx][winning_drop.to().index()] > 2_000,
+            "cutoff drop move must receive positive gravity bonus"
+        );
+        assert!(
+            det_engine.history[Color::Black.index()][failed_idx][failed_quiet.to().index()] < 4_000,
+            "failed quiet move tried before drop cutoff must receive negative Malus"
+        );
+
+        // allow_null = true のときは直前の相手の駒打ち手に対する応手も Countermove テーブルへ記録される
+        det_engine.clear();
+        det_engine.history[Color::Black.index()][failed_idx][failed_quiet.to().index()] = 4_000;
+        det_engine.history[Color::Black.index()][win_idx][winning_drop.to().index()] = 2_000;
+        let _ = det_engine.negamax(&mut drop_pos_with_prev, 2, 499, 500, 1, true, &ctx);
+        assert_eq!(
+            det_engine.probe_counter_move(Color::Black, opp_drop),
+            Some(winning_drop),
+            "countermove table must record quiet drop reply to opponent drop move"
+        );
+        // 後手側テーブルには混線しないこと
+        assert_eq!(det_engine.probe_counter_move(Color::White, opp_drop), None);
+    }
+
+    #[test]
+    fn consecutive_root_searches_decay_history_preserve_countermove_and_clear_resets_all() {
+        let mut pos = Position::from_sfen("4k4/9/9/9/9/9/4P4/9/4K4 b - 30").unwrap();
+        let mut engine = SearchEngine::new(1).with_use_book(false);
+
+        // 探索で使用されない別マスへ履歴・応手・キラーを事前注入
+        let sentinel_pos_mv = Move::from_usi("9i9h").unwrap();
+        let sentinel_neg_mv = Move::from_usi("1i1h").unwrap();
+        let sentinel_one_pos = Move::from_usi("9a9b").unwrap();
+        let sentinel_one_neg = Move::from_usi("1a1b").unwrap();
+        let prev_drop = Move::from_usi("P*8e").unwrap();
+        let reply_drop = Move::from_usi("S*7e").unwrap();
+
+        let p_idx = move_from_or_drop_index(sentinel_pos_mv).unwrap();
+        let n_idx = move_from_or_drop_index(sentinel_neg_mv).unwrap();
+        let op_idx = move_from_or_drop_index(sentinel_one_pos).unwrap();
+        let on_idx = move_from_or_drop_index(sentinel_one_neg).unwrap();
+
+        engine.history[Color::Black.index()][p_idx][sentinel_pos_mv.to().index()] = 1_000;
+        engine.history[Color::White.index()][n_idx][sentinel_neg_mv.to().index()] = -1_000;
+        engine.history[Color::Black.index()][op_idx][sentinel_one_pos.to().index()] = 1;
+        engine.history[Color::White.index()][on_idx][sentinel_one_neg.to().index()] = -1;
+        engine.record_counter_move(Color::Black, prev_drop, reply_drop);
+        engine.killer_moves[2][0] = Some(reply_drop);
+
+        // 新しいルート探索を実行すると History は 1/2 へ減衰（負の -1 も 0 へ収束）、Countermove は維持、Killer はクリア
+        let _ = engine.search_fixed_depth_outcome(&mut pos, 1);
+        assert_eq!(
+            engine.history[Color::Black.index()][p_idx][sentinel_pos_mv.to().index()],
+            500
+        );
+        assert_eq!(
+            engine.history[Color::White.index()][n_idx][sentinel_neg_mv.to().index()],
+            -500
+        );
+        assert_eq!(
+            engine.history[Color::Black.index()][op_idx][sentinel_one_pos.to().index()],
+            0
+        );
+        assert_eq!(
+            engine.history[Color::White.index()][on_idx][sentinel_one_neg.to().index()],
+            0
+        );
+        assert_eq!(
+            engine.probe_counter_move(Color::Black, prev_drop),
+            Some(reply_drop),
+            "countermove must persist across consecutive searches in the same game"
+        );
+        assert_eq!(
+            engine.killer_moves[2][0], None,
+            "ply-local killers from previous root search must be cleared on new search"
+        );
+
+        // clear() ですべて全リセットされること
+        engine.clear();
+        assert_eq!(
+            engine.history[Color::Black.index()][p_idx][sentinel_pos_mv.to().index()],
+            0
+        );
+        assert_eq!(
+            engine.history[Color::White.index()][n_idx][sentinel_neg_mv.to().index()],
+            0
+        );
+        assert_eq!(engine.probe_counter_move(Color::Black, prev_drop), None);
+        assert_eq!(engine.killer_moves, [[None; 2]; 64]);
+    }
+
+    #[test]
+    fn negamax_lmr_applies_to_enemy_zone_quiet_drop_and_reads_pre_move_side_history() {
+        use super::super::ordering::HISTORY_MAX;
+
+        // 5a 後手玉・5i 先手玉・先手持ち駒金（王手でない敵陣駒打ち G*1c が静手として存在する合法局面）
+        let sfen = "4k4/9/9/9/9/9/9/9/4K4 b G 1";
+        let tt_mv = Move::from_usi("5i4h").unwrap();
+        let k1 = Move::from_usi("5i6h").unwrap();
+        let enemy_drop = Move::from_usi("G*1c").unwrap();
+        let drop_idx = move_from_or_drop_index(enemy_drop).unwrap();
+
+        let run_case = |black_hist: i16, white_hist: i16| -> u64 {
+            let mut pos = Position::from_sfen(sfen).unwrap();
+            let mut engine = SearchEngine::new(2).with_use_book(false);
+            // tt_mv (#1) -> k1 (#2) -> enemy_drop (#3, Killer 2 のため History 値に関わらず着手順位 3 固定)
+            engine
+                .tt
+                .store(pos.hash, 1, 0, None, NodeType::UpperBound, Some(tt_mv));
+            engine.killer_moves[1] = [Some(k1), Some(enemy_drop)];
+            engine.history[Color::Black.index()][drop_idx][enemy_drop.to().index()] = black_hist;
+            engine.history[Color::White.index()][drop_idx][enemy_drop.to().index()] = white_hist;
+
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let tc = TimeControl {
+                infinite: true,
+                ..Default::default()
+            };
+            let time_mgr = TimeManager::new(&tc, pos.side_to_move);
+            let ctx = SearchContext {
+                time_mgr: &time_mgr,
+                stop_flag: &stop_flag,
+                max_nodes: None,
+            };
+            // 高めのゼロウィンドウ [2000, 2001] で全手を Fail-Low させ、enemy_drop の LMR 削減差を純粋に観測
+            let _ = engine.negamax(&mut pos, 5, 2_000, 2_001, 1, false, &ctx);
+            engine.nodes()
+        };
+
+        let nodes_good_hist = run_case(HISTORY_MAX as i16, 0);
+        let nodes_good_hist_with_opp_malus = run_case(HISTORY_MAX as i16, -(HISTORY_MAX as i16));
+        let nodes_bad_hist = run_case(-(HISTORY_MAX as i16), 0);
+
+        assert_eq!(
+            nodes_good_hist, nodes_good_hist_with_opp_malus,
+            "LMR must read pre-move side-to-move history (not opponent table after do_move)"
+        );
+        assert!(
+            nodes_bad_hist < nodes_good_hist,
+            "enemy-zone quiet drop must be LMR-eligible and reduce deeper on negative history (bad={nodes_bad_hist} vs good={nodes_good_hist})"
+        );
+    }
+
+    #[test]
+    fn negamax_rfp_respects_pv_and_negative_mate_window_guards() {
+        // 先手飛車得（static_eval が大きく正・双方玉非王手）な合法到達局面
+        let sfen = "4k4/9/9/9/9/9/3R5/9/4K4 b - 1";
+        let check_pos = Position::from_sfen(sfen).unwrap();
+        assert!(!check_pos.is_in_check(Color::Black) && !check_pos.is_in_check(Color::White));
+        let run_window = |alpha: i32, beta: i32| -> (i32, u64) {
+            let mut pos = Position::from_sfen(sfen).unwrap();
+            let mut engine = SearchEngine::new(1).with_use_book(false);
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let tc = TimeControl {
+                infinite: true,
+                ..Default::default()
+            };
+            let time_mgr = TimeManager::new(&tc, pos.side_to_move);
+            let ctx = SearchContext {
+                time_mgr: &time_mgr,
+                stop_flag: &stop_flag,
+                max_nodes: None,
+            };
+            let score = engine.negamax(&mut pos, 1, alpha, beta, 1, false, &ctx);
+            (score, engine.nodes())
+        };
+
+        // 1. 非PV・非詰み窓 (beta = 0, static_eval - 120 >= 0): RFP が 1 ノードでベータカット
+        let (non_pv_score, non_pv_nodes) = run_window(-1, 0);
+        assert_eq!(non_pv_score, 0);
+        assert_eq!(
+            non_pv_nodes, 1,
+            "non-PV non-mate RFP must cut immediately in 1 node"
+        );
+
+        // 2. PV 窓 (beta - alpha > 1): static_eval - 120 >= beta でも RFP せず実探索する
+        let (_pv_score, pv_nodes) = run_window(-2_000, 0);
+        assert!(
+            pv_nodes > 1,
+            "PV node must NOT fire RFP (got nodes={pv_nodes})"
+        );
+
+        // 3. 負の詰み域ゼロ窓 (beta <= -(MATE_SCORE - 200)): RFP せず実探索する
+        let neg_mate_beta = -(MATE_SCORE - 10);
+        let (_neg_mate_score, neg_mate_nodes) = run_window(neg_mate_beta - 1, neg_mate_beta);
+        assert!(
+            neg_mate_nodes > 1,
+            "negative mate window must NOT fire RFP (got nodes={neg_mate_nodes})"
+        );
+    }
+
+    #[test]
+    fn negamax_futility_pruning_protects_checking_quiet_moves_and_pv_window() {
+        // 先手は大幅駒損（static_eval << 0）かつ成り手ゼロだが、非戦術静手 4c5b / 5c5b が 1 手詰め王手
+        let sfen = "4k4/3p1p3/4GG3/9/9/9/r1r1g1g2/9/4K4 b - 1";
+        let non_mate_first = Move::from_usi("5i4i").unwrap();
+
+        let mut pos = Position::from_sfen(sfen).unwrap();
+        let mut engine = SearchEngine::new(1).with_use_book(false);
+        assert!(
+            engine.evaluate(&pos) + 180 < 0,
+            "fixture static_eval must be deep in futility range"
+        );
+        // Killer 1 で弱い手 5i4i を最優先にし（TT depth=1 カットオフを避けつつ）、legal_move_count >= 1 の状態で王手静手を評価させる
+        engine.killer_moves[1][0] = Some(non_mate_first);
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let tc = TimeControl {
+            infinite: true,
+            ..Default::default()
+        };
+        let time_mgr = TimeManager::new(&tc, pos.side_to_move);
+        let ctx = SearchContext {
+            time_mgr: &time_mgr,
+            stop_flag: &stop_flag,
+            max_nodes: None,
+        };
+
+        // 1. depth=1 非PV ゼロ窓 [0, 1]: Futility 条件成立下でも王手静手 4c5b / 5c5b を保護し詰みを発見する
+        let score = engine.negamax(&mut pos, 1, 0, 1, 1, false, &ctx);
+        assert!(
+            score >= MATE_SCORE - 200,
+            "Futility Pruning must protect checking quiet moves 4c5b/5c5b (got score={score})"
+        );
+
+        // 2. 王手手のない劣勢局面では、PV 窓は全静手を探索する一方、非PV 窓は Futility で非王手静手を枝刈りする
+        let quiet_losing_sfen = "4k4/9/9/9/9/9/r1rg1g3/9/4K4 b - 1";
+        let run_case = |alpha: i32, beta: i32| -> u64 {
+            let mut p = Position::from_sfen(quiet_losing_sfen).unwrap();
+            let mut eng = SearchEngine::new(1).with_use_book(false);
+            let _ = eng.negamax(&mut p, 1, alpha, beta, 1, false, &ctx);
+            eng.nodes()
+        };
+        let pv_nodes = run_case(-1, 1);
+        let non_pv_nodes = run_case(0, 1);
+        assert!(
+            non_pv_nodes < pv_nodes,
+            "Futility Pruning must prune non-checking quiet moves on non-PV while keeping PV unpruned (non_pv={non_pv_nodes}, pv={pv_nodes})"
+        );
+    }
+
+    #[test]
+    fn negamax_lmp_prunes_late_non_checking_quiets_protects_checks_and_never_false_stalemates() {
+        // 1. 非PV depth=2 では LMP が遅い非王手静手を枝刈りし、PV 窓より大幅に少ないノード数となる
+        let drop_sfen = "4k4/9/9/9/9/9/9/9/4K4 b G 1";
+        let run_drop = |alpha: i32, beta: i32| -> u64 {
+            let mut pos = Position::from_sfen(drop_sfen).unwrap();
+            let mut engine = SearchEngine::new(2).with_use_book(false);
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let tc = TimeControl {
+                infinite: true,
+                ..Default::default()
+            };
+            let time_mgr = TimeManager::new(&tc, pos.side_to_move);
+            let ctx = SearchContext {
+                time_mgr: &time_mgr,
+                stop_flag: &stop_flag,
+                max_nodes: None,
+            };
+            let _ = engine.negamax(&mut pos, 2, alpha, beta, 1, false, &ctx);
+            engine.nodes()
+        };
+        let pv_nodes = run_drop(1_999, 2_001);
+        let non_pv_nodes = run_drop(2_000, 2_001);
+        assert!(
+            non_pv_nodes * 2 < pv_nodes,
+            "LMP at depth=2 non-PV must prune late quiet moves sharply (non_pv={non_pv_nodes}, pv={pv_nodes})"
+        );
+
+        // 2. LMP しきい値（depth=2: 7 手）より後ろに並んだ王手静手 4c5b / 5c5b でも保護され詰みを発見する
+        let check_sfen = "4k4/3p1p3/4GG3/9/9/9/r1r1g1g2/9/4K4 b - 1";
+        let mate_mv_1 = Move::from_usi("4c5b").unwrap();
+        let mate_mv_2 = Move::from_usi("5c5b").unwrap();
+        let mut check_pos = Position::from_sfen(check_sfen).unwrap();
+        let mut check_engine = SearchEngine::new(2).with_use_book(false);
+        // 詰み王手静手すべてに最低履歴を与えて全静手の最後尾（>= 10 手目）へ追いやる
+        check_engine.set_history_entry(Color::Black, mate_mv_1, -16_000);
+        check_engine.set_history_entry(Color::Black, mate_mv_2, -16_000);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let tc = TimeControl {
+            infinite: true,
+            ..Default::default()
+        };
+        let time_mgr = TimeManager::new(&tc, check_pos.side_to_move);
+        let ctx = SearchContext {
+            time_mgr: &time_mgr,
+            stop_flag: &stop_flag,
+            max_nodes: None,
+        };
+        let check_score = check_engine.negamax(&mut check_pos, 2, 0, 1, 1, false, &ctx);
+        assert!(
+            check_score >= MATE_SCORE - 200,
+            "LMP must protect late checking quiet moves 4c5b/5c5b (got score={check_score})"
+        );
+
+        // 3. ピンされた非合法疑似合法手が先頭に多数並んでも legal_move_count == 0 の合法静手を刈らない
+        //    5a 後手飛が 5g 先手飛をピン（横移動 8 手はすべて非合法）、後手は 2b 角・1b 金得で先手劣勢
+        let pinned_sfen = "4r3k/7bg/9/9/9/9/4R4/9/4K4 b - 1";
+        let mut pinned_pos = Position::from_sfen(pinned_sfen).unwrap();
+        assert!(!pinned_pos.is_in_check(Color::Black) && !pinned_pos.is_in_check(Color::White));
+        let legal_moves = MoveGenerator::generate_legal_moves(&mut pinned_pos);
+        assert!(
+            !legal_moves.is_empty(),
+            "pinned fixture must have legal moves"
+        );
+        let mut pinned_engine = SearchEngine::new(1).with_use_book(false);
+        // 合法手すべてに負履歴、横移動の非合法疑似合法手へ正履歴を与えて非合法手を先頭に集める
+        for mv in MoveGenerator::generate_pseudo_legal_moves(&pinned_pos) {
+            if legal_moves.contains(&mv) {
+                pinned_engine.set_history_entry(Color::Black, mv, -16_000);
+            } else {
+                pinned_engine.set_history_entry(Color::Black, mv, 16_000);
+            }
+        }
+        let score = pinned_engine.negamax(&mut pinned_pos, 1, 2_000, 2_001, 1, false, &ctx);
+        assert!(
+            score > -MATE_SCORE + 200,
+            "illegal pseudo-legal moves must not trigger Futility/LMP false stalemate loss (got score={score})"
+        );
+    }
+
+    #[test]
+    fn negamax_see_pruning_protects_checking_sacrifice_captures() {
+        // 先手大幅駒損（static_eval << 0 で RFP 非発火・全駒枚数合法）だが、5c5b（飛で歩を取る王手、SEE < -240）→ 4a5b → G*4a で詰み
+        let sfen = "3lkg3/3pppG2/4R4/2B6/9/9/r2g1s1s1/1b7/4K4 b G 1";
+        let sac_mv = Move::from_usi("5c5b").unwrap();
+        let quiet_tt = Move::from_usi("5i4i").unwrap();
+        let mut pos = Position::from_sfen(sfen).unwrap();
+        assert!(!pos.is_in_check(Color::Black) && !pos.is_in_check(Color::White));
+        assert!(
+            super::super::see::SEE::evaluate(&pos, sac_mv) < -240,
+            "fixture capture 5c5b must have SEE < -240 to exercise SEE pruning"
+        );
+
+        let mut engine = SearchEngine::new(2).with_use_book(false);
+        assert!(
+            engine.evaluate(&pos) < -500,
+            "fixture static_eval must be negative so RFP does not cut"
+        );
+        engine.tt.store(
+            pos.hash,
+            1,
+            -2_000,
+            None,
+            NodeType::UpperBound,
+            Some(quiet_tt),
+        );
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let tc = TimeControl {
+            infinite: true,
+            ..Default::default()
+        };
+        let time_mgr = TimeManager::new(&tc, pos.side_to_move);
+        let ctx = SearchContext {
+            time_mgr: &time_mgr,
+            stop_flag: &stop_flag,
+            max_nodes: None,
+        };
+        // depth=2 非PV ゼロ窓 [0, 1]: SEE Pruning 発動条件下でも王手駒取り 5c5b を保護し詰み発見
+        let score = engine.negamax(&mut pos, 2, 0, 1, 1, false, &ctx);
+        assert!(
+            score >= MATE_SCORE - 200,
+            "SEE Pruning must protect checking sacrifice capture 5c5b (got score={score})"
+        );
+    }
+
+    #[test]
+    fn check_extension_respects_in_check_depth_and_ply_bounds() {
+        assert_eq!(CHECK_EXT_MAX_DEPTH, 20);
+        assert_eq!(CHECK_EXT_MAX_PLY, 32);
+
+        // 非王手では深さ・ply に関わらず延長しない
+        for depth in [0u8, 1, 19, 20, u8::MAX] {
+            for ply in [0usize, 1, 31, 32, 63] {
+                assert_eq!(check_extension(false, depth, ply), 0);
+            }
+        }
+
+        // 王手中かつ depth < 20 かつ ply < 32 でのみ +1 延長（depth == 0 境界も含む）
+        assert_eq!(check_extension(true, 0, 1), 1);
+        assert_eq!(check_extension(true, 19, 31), 1);
+        assert_eq!(check_extension(true, 0, 31), 1);
+        assert_eq!(check_extension(true, 19, 0), 1);
+
+        // 上限到達時（depth >= 20 または ply >= 32）および u8::MAX で延長停止・オーバーフローなし
+        assert_eq!(check_extension(true, 20, 1), 0);
+        assert_eq!(check_extension(true, 20, 31), 0);
+        assert_eq!(check_extension(true, 19, 32), 0);
+        assert_eq!(check_extension(true, 0, 32), 0);
+        assert_eq!(check_extension(true, u8::MAX, 1), 0);
+        assert_eq!(check_extension(true, 10, usize::MAX), 0);
+    }
+
+    fn with_infinite_ctx<R>(side: Color, f: impl FnOnce(&SearchContext<'_>) -> R) -> R {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let tc = TimeControl {
+            infinite: true,
+            ..Default::default()
+        };
+        let time_mgr = TimeManager::new(&tc, side);
+        let ctx = SearchContext {
+            time_mgr: &time_mgr,
+            stop_flag: &stop_flag,
+            max_nodes: None,
+        };
+        f(&ctx)
+    }
+
+    #[test]
+    fn negamax_does_not_apply_unconditional_recapture_extension() {
+        // 5b 後手飛が 5e を紐付けた状態で、後手 5d 歩が 5e 先手歩を取る -> 先手 5g 飛による 5g5e は
+        // 直前駒取りマスへの取り返し手（かつ SEE < 0）となる。
+        // 先手に金・銀・角の余剰駒を置き、5g5e 後の子局面で後手側が RFP / NMP 早期カットせず必ず TT へ深さを保存するようにする。
+        let before_cap_sfen = "8k/4r4/9/4p4/4P4/9/4R4/2G1S1B2/4K4 w - 1";
+        let white_cap = Move::from_usi("5d5e").unwrap();
+        let black_recap = Move::from_usi("5g5e").unwrap();
+
+        let mut pos_with_cap_history = Position::from_sfen(before_cap_sfen).unwrap();
+        pos_with_cap_history.do_move(white_cap);
+        assert!(
+            pos_with_cap_history
+                .history
+                .last()
+                .is_some_and(|rec| rec.captured.is_some() && rec.mv == white_cap),
+            "fixture must record previous capture on 5e in position history"
+        );
+        assert!(
+            !pos_with_cap_history.is_in_check(Color::Black)
+                && !pos_with_cap_history.is_in_check(Color::White)
+        );
+        assert!(
+            super::super::see::SEE::evaluate(&pos_with_cap_history, black_recap) < 0,
+            "5g5e recapture must have SEE < 0 to verify non-PV negative-SEE recapture is not extended"
+        );
+
+        // 同一盤面だが履歴が空（prev_rec == None）の比較局面
+        let mut pos_without_history = Position::from_sfen(&pos_with_cap_history.to_sfen()).unwrap();
+        assert!(pos_without_history.history.is_empty());
+
+        // 5g5e 後の子局面ハッシュを事前計算（非王手）
+        let mut child_probe = pos_without_history.clone();
+        child_probe.do_move(black_recap);
+        assert!(!child_probe.is_in_check(child_probe.side_to_move));
+        let recap_child_hash = child_probe.hash;
+
+        let run_non_pv_depth3 = |pos: &mut Position| -> (u64, u8) {
+            let mut engine = SearchEngine::new(2).with_use_book(false);
+            // depth=0 の TT ヒントで 5g5e を最優先手にして非PVゼロ窓 [0, 1] で必ず探索させる
+            engine.tt.store(
+                pos.hash,
+                0,
+                0,
+                None,
+                NodeType::UpperBound,
+                Some(black_recap),
+            );
+            // depth=3（旧 Recapture Extension の depth<=6 対象）の非PVゼロ窓で探索
+            with_infinite_ctx(pos.side_to_move, |ctx| {
+                let _ = engine.negamax(pos, 3, 0, 1, 1, false, ctx);
+            });
+            let child_depth = engine
+                .tt
+                .probe(recap_child_hash)
+                .expect("5g5e recapture child must be searched and stored in TT")
+                .depth;
+            (engine.nodes(), child_depth)
+        };
+
+        let (nodes_with_history, child_depth_with_history) =
+            run_non_pv_depth3(&mut pos_with_cap_history);
+        let (nodes_without_history, child_depth_without_history) =
+            run_non_pv_depth3(&mut pos_without_history);
+
+        assert_eq!(
+            child_depth_with_history, 2,
+            "recapture at depth=3 must search child at depth=2 (no +1 recapture extension)"
+        );
+        assert_eq!(child_depth_without_history, 2);
+        assert_eq!(
+            nodes_with_history, nodes_without_history,
+            "previous capture history must not trigger extra recapture search nodes"
+        );
+    }
+
+    #[test]
+    fn negamax_check_extension_extends_below_bounds_and_stops_at_ply_and_depth_caps() {
+        // 先手玉 9i が 9g 後手飛から王手を受け、唯一の合法回避手が 9i8h の局面
+        let sfen = "8k/9/9/9/9/9/r8/2p6/K1g6 b - 1";
+        let mut pos = Position::from_sfen(sfen).unwrap();
+        assert!(pos.is_in_check(Color::Black));
+        assert!(!pos.is_in_check(Color::White));
+        let evasions = MoveGenerator::generate_legal_moves(&mut pos);
+        assert_eq!(
+            evasions,
+            vec![Move::from_usi("9i8h").unwrap()],
+            "fixture must have a unique legal evasion 9i8h"
+        );
+        let evasion = evasions[0];
+
+        let mut child_probe = pos.clone();
+        child_probe.do_move(evasion);
+        let child_hash = child_probe.hash;
+
+        let run_at = |depth: u8, ply: usize| -> Option<u8> {
+            let mut p = Position::from_sfen(sfen).unwrap();
+            let mut engine = SearchEngine::new(2).with_use_book(false);
+            // 唯一の回避手後の子局面へ高深度 Exact TT を注入し、depth=19/20 でも 1 ノードで安全に終了させる
+            engine
+                .tt
+                .store(child_hash, 25, 0, None, NodeType::Exact, None);
+            with_infinite_ctx(p.side_to_move, |ctx| {
+                let _ = engine.negamax(&mut p, depth, -1, 0, ply, false, ctx);
+            });
+            engine.tt.probe(p.hash).map(|e| e.depth)
+        };
+
+        // 1. depth=0, ply=1: Check Extension により depth=1 の negamax として探索・TT 格納される
+        assert_eq!(run_at(0, 1), Some(1));
+        // 2. depth=1, ply=31: ply 上限未満のため depth=2 へ延長
+        assert_eq!(run_at(1, 31), Some(2));
+        // 3. depth=1, ply=32: ply 上限到達のため延長せず depth=1 のまま
+        assert_eq!(run_at(1, 32), Some(1));
+        // 4. depth=0, ply=32: ply 上限到達のため延長せず qsearch へ落ち、negamax TT 格納なし
+        assert_eq!(run_at(0, 32), None);
+        // 5. depth=19, ply=1: depth 上限未満のため depth=20 へ延長
+        assert_eq!(run_at(19, 1), Some(20));
+        // 6. depth=20, ply=1: depth 上限到達のため延長せず depth=20 のまま（21 にならない）
+        assert_eq!(run_at(20, 1), Some(20));
     }
 }

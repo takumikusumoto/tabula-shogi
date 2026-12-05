@@ -263,7 +263,7 @@ fn parse_piece_type(text: &str) -> Option<(PieceType, &str)> {
         ("角", Bishop),
         ("飛", Rook),
         ("玉", King),
-        ("王", King)
+        ("王", King),
     ] {
         if let Some(rest) = text.strip_prefix(name) {
             return Some((piece_type, rest));

@@ -2,9 +2,12 @@ use crate::board::Position;
 use crate::movegen::MoveGenerator;
 use crate::types::Move;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 pub const DFPN_INFINITY: u32 = 100_000_000;
 pub const DFPN_DEFAULT_MAX_NODES: u32 = 300_000;
+const DFPN_TIME_CHECK_MASK: u32 = 63;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DfpnNode {
@@ -17,6 +20,7 @@ pub struct DfpnSolver {
     table: HashMap<u64, DfpnNode>,
     max_nodes: u32,
     nodes_searched: u32,
+    aborted: bool,
 }
 
 impl Default for DfpnSolver {
@@ -27,21 +31,42 @@ impl Default for DfpnSolver {
 
 impl DfpnSolver {
     pub fn new(max_nodes: u32) -> Self {
+        let init_cap = (max_nodes.min(4096) as usize).max(64);
         DfpnSolver {
-            table: HashMap::with_capacity(32768),
+            table: HashMap::with_capacity(init_cap),
             max_nodes,
             nodes_searched: 0,
+            aborted: false,
         }
     }
 
     /// 詰み探索のエントリポイント
     /// 詰みがあれば (true, Some(初回王手)) を返し、詰みがなければ (false, None) を返す
     pub fn solve(&mut self, pos: &mut Position) -> (bool, Option<Move>) {
+        self.solve_with_limit(pos, None, None)
+    }
+
+    /// 停止フラグ・時間締切付きの詰み探索
+    pub fn solve_with_limit(
+        &mut self,
+        pos: &mut Position,
+        stop_flag: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) -> (bool, Option<Move>) {
         self.table.clear();
         self.nodes_searched = 0;
+        self.aborted = false;
+
+        if self.should_abort(stop_flag, deadline) {
+            return (false, None);
+        }
 
         let root_hash = pos.hash;
-        self.mid(pos, DFPN_INFINITY, DFPN_INFINITY, true);
+        self.mid(pos, DFPN_INFINITY, DFPN_INFINITY, true, stop_flag, deadline);
+
+        if self.aborted {
+            return (false, None);
+        }
 
         if let Some(entry) = self.table.get(&root_hash)
             && entry.pn == 0
@@ -51,11 +76,39 @@ impl DfpnSolver {
         (false, None)
     }
 
+    #[inline(always)]
+    fn should_abort(&self, stop_flag: Option<&AtomicBool>, deadline: Option<Instant>) -> bool {
+        if stop_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return true;
+        }
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return true;
+        }
+        false
+    }
+
     /// Multiple Iterative Deepening (MID) による証明数・反証数探索
     /// is_or_node: 王手をかける側（攻め方）が手番のとき true, 王手を外す側（受け方）が手番のとき false
-    fn mid(&mut self, pos: &mut Position, target_pn: u32, target_dn: u32, is_or_node: bool) {
+    fn mid(
+        &mut self,
+        pos: &mut Position,
+        target_pn: u32,
+        target_dn: u32,
+        is_or_node: bool,
+        stop_flag: Option<&AtomicBool>,
+        deadline: Option<Instant>,
+    ) {
+        if self.aborted {
+            return;
+        }
         self.nodes_searched += 1;
         if self.nodes_searched > self.max_nodes {
+            return;
+        }
+        if (self.nodes_searched & DFPN_TIME_CHECK_MASK) == 0
+            && self.should_abort(stop_flag, deadline)
+        {
+            self.aborted = true;
             return;
         }
 
@@ -117,7 +170,7 @@ impl DfpnSolver {
         });
 
         loop {
-            if self.nodes_searched > self.max_nodes {
+            if self.aborted || self.nodes_searched > self.max_nodes {
                 break;
             }
 
@@ -176,8 +229,18 @@ impl DfpnSolver {
                     target_dn.saturating_sub(current_dn.saturating_sub(min_child_pn_dn));
 
                 pos.do_move(best_child_move);
-                self.mid(pos, sub_target_pn, sub_target_dn, false);
+                self.mid(
+                    pos,
+                    sub_target_pn,
+                    sub_target_dn,
+                    false,
+                    stop_flag,
+                    deadline,
+                );
                 pos.undo_move();
+                if self.aborted {
+                    break;
+                }
             } else {
                 // AND節点: pn = sum(child.pn), dn = min(child.dn)
                 current_pn = 0;
@@ -226,8 +289,11 @@ impl DfpnSolver {
                     target_pn.saturating_sub(current_pn.saturating_sub(min_child_dn_pn));
 
                 pos.do_move(best_child_move);
-                self.mid(pos, sub_target_pn, sub_target_dn, true);
+                self.mid(pos, sub_target_pn, sub_target_dn, true, stop_flag, deadline);
                 pos.undo_move();
+                if self.aborted {
+                    break;
+                }
             }
 
             self.table.insert(

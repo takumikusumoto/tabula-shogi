@@ -136,6 +136,13 @@ impl UsiCommand {
                         "byoyomi" => tc.byoyomi = parts.next().and_then(|v| v.parse().ok()),
                         "binc" => tc.binc = parts.next().and_then(|v| v.parse().ok()),
                         "winc" => tc.winc = parts.next().and_then(|v| v.parse().ok()),
+                        "nodes" => tc.nodes = parts.next().and_then(|v| v.parse().ok()),
+                        "depth" => {
+                            tc.depth = parts
+                                .next()
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .map(|d| d.min(u8::MAX as u64) as u8);
+                        }
                         "infinite" => tc.infinite = true,
                         _ => {}
                     }

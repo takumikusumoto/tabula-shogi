@@ -600,4 +600,376 @@ mod tests {
         );
         let _ = std::fs::remove_file(corrupt_path);
     }
+
+    #[test]
+    fn test_usi_parser_nodes_depth_and_ownbook() {
+        use tabula_shogi::search::TimeControl;
+        use tabula_shogi::usi::UsiCommand;
+
+        match UsiCommand::parse("go nodes 100000") {
+            UsiCommand::Go(tc) => {
+                assert_eq!(tc.nodes, Some(100_000));
+                assert_eq!(tc.depth, None);
+                assert!(!tc.infinite);
+            }
+            other => panic!("Expected Go command, got {:?}", other),
+        }
+
+        match UsiCommand::parse("go depth 6") {
+            UsiCommand::Go(tc) => {
+                assert_eq!(tc.depth, Some(6));
+                assert_eq!(tc.nodes, None);
+                assert!(!tc.infinite);
+            }
+            other => panic!("Expected Go command, got {:?}", other),
+        }
+
+        match UsiCommand::parse("go depth 300 nodes 500 btime 1000 wtime 2000 binc 100 winc 100") {
+            UsiCommand::Go(tc) => {
+                assert_eq!(tc.depth, Some(u8::MAX));
+                assert_eq!(tc.nodes, Some(500));
+                assert_eq!(tc.btime, Some(1000));
+                assert_eq!(tc.wtime, Some(2000));
+                assert_eq!(tc.binc, Some(100));
+                assert_eq!(tc.winc, Some(100));
+            }
+            other => panic!("Expected Go command, got {:?}", other),
+        }
+
+        // movetime is intentionally unsupported (byoyomi is used for fixed per-move time)
+        match UsiCommand::parse("go movetime 1000") {
+            UsiCommand::Go(tc) => {
+                assert_eq!(tc, TimeControl::default());
+            }
+            other => panic!("Expected Go command, got {:?}", other),
+        }
+
+        assert_eq!(
+            UsiCommand::parse("setoption name OwnBook value false"),
+            UsiCommand::SetOption {
+                name: "OwnBook".to_string(),
+                value: "false".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_usi_handler_ownbook_persists_across_hash_resize() {
+        use tabula_shogi::UsiHandler;
+        use tabula_shogi::usi::UsiCommand;
+
+        let mut handler = UsiHandler::new();
+        assert!(handler.use_book(), "OwnBook default must be true");
+
+        handler.process_command(UsiCommand::SetOption {
+            name: "ownbook".to_string(),
+            value: "FALSE".to_string(),
+        });
+        assert!(!handler.use_book());
+
+        // USI_Hash 変更による SearchEngine 再生成後も OwnBook=false が維持される
+        handler.process_command(UsiCommand::SetOption {
+            name: "USI_Hash".to_string(),
+            value: "16".to_string(),
+        });
+        assert!(
+            !handler.use_book(),
+            "OwnBook=false must persist across USI_Hash engine recreation"
+        );
+
+        // 不正値では現在値が変化しない
+        handler.process_command(UsiCommand::SetOption {
+            name: "OwnBook".to_string(),
+            value: "maybe".to_string(),
+        });
+        assert!(!handler.use_book());
+
+        handler.process_command(UsiCommand::SetOption {
+            name: "OWNBOOK".to_string(),
+            value: "True".to_string(),
+        });
+        assert!(handler.use_book());
+    }
+
+    #[test]
+    fn test_usi_binary_pipe_protocol_ownbook_nodes_depth_and_flush() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Child, ChildStdin, Command, Stdio};
+        use std::sync::mpsc::{self, Receiver};
+        use std::time::{Duration, Instant};
+
+        struct UsiProcessGuard {
+            child: Child,
+            stdin: Option<ChildStdin>,
+            rx: Receiver<String>,
+        }
+
+        impl UsiProcessGuard {
+            fn spawn() -> Self {
+                let mut child = Command::new(env!("CARGO_BIN_EXE_tabula-shogi"))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("failed to spawn tabula-shogi binary");
+                let stdin = child.stdin.take().expect("child stdin must be piped");
+                let stdout = child.stdout.take().expect("child stdout must be piped");
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Self {
+                    child,
+                    stdin: Some(stdin),
+                    rx,
+                }
+            }
+
+            fn send(&mut self, cmd: &str) {
+                let stdin = self.stdin.as_mut().expect("stdin already closed");
+                writeln!(stdin, "{cmd}").expect("failed to write USI command");
+                stdin.flush().expect("failed to flush USI stdin");
+            }
+
+            fn read_until(
+                &self,
+                predicate: impl Fn(&str) -> bool,
+                timeout: Duration,
+            ) -> Vec<String> {
+                let deadline = Instant::now() + timeout;
+                let mut lines = Vec::new();
+                loop {
+                    let remaining = deadline.checked_duration_since(Instant::now()).expect(
+                        "timed out waiting for USI response (possible missing stdout flush)",
+                    );
+                    let line = self
+                        .rx
+                        .recv_timeout(remaining)
+                        .expect("timed out or EOF waiting for USI response");
+                    let matched = predicate(&line);
+                    lines.push(line);
+                    if matched {
+                        return lines;
+                    }
+                }
+            }
+        }
+
+        impl Drop for UsiProcessGuard {
+            fn drop(&mut self) {
+                self.stdin.take();
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        let timeout = Duration::from_secs(10);
+        let mut proc = UsiProcessGuard::spawn();
+
+        // 1. usi -> OwnBook オプション宣言と usiok 即時受信
+        proc.send("usi");
+        let usi_lines = proc.read_until(|l| l == "usiok", timeout);
+        assert!(
+            usi_lines
+                .iter()
+                .any(|l| l == "option name OwnBook type check default true"),
+            "usi output must declare OwnBook option, got: {:?}",
+            usi_lines
+        );
+
+        // 2. isready -> readyok 即時受信
+        proc.send("isready");
+        let ready_lines = proc.read_until(|l| l == "readyok", timeout);
+        assert_eq!(ready_lines.last().map(String::as_str), Some("readyok"));
+
+        // 3. 既定 (OwnBook=true) では平手初期局面で定跡手を返す GUI 互換挙動を維持
+        proc.send("setoption name Eval_Type value HCE");
+        proc.send("usinewgame");
+        proc.send("position startpos");
+        proc.send("go depth 1");
+        let book_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        assert!(
+            book_lines
+                .iter()
+                .any(|l| l.contains("info string book move found: 7g7f")),
+            "default OwnBook=true must return opening book move on startpos, got: {:?}",
+            book_lines
+        );
+        assert_eq!(book_lines.last().map(String::as_str), Some("bestmove 7g7f"));
+
+        // 4. setoption name OwnBook value false の直後に USI_Hash 変更を挟んでも OwnBook=false を維持
+        proc.send("setoption name ownbook value FALSE");
+        proc.send("setoption name USI_Hash value 16");
+        proc.send("isready");
+        proc.read_until(|l| l == "readyok", timeout);
+
+        proc.send("position startpos");
+        proc.send("go depth 2");
+        let depth2_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        assert!(
+            !depth2_lines.iter().any(|l| l.contains("book move found")),
+            "OwnBook=false must suppress opening book after USI_Hash resize, got: {:?}",
+            depth2_lines
+        );
+        assert!(
+            depth2_lines.iter().any(|l| l.starts_with("info depth 2 ")),
+            "go depth 2 must reach depth 2, got: {:?}",
+            depth2_lines
+        );
+        assert!(
+            !depth2_lines.iter().any(|l| l.starts_with("info depth 3 ")),
+            "go depth 2 must not exceed depth 2, got: {:?}",
+            depth2_lines
+        );
+        let start_legal = MoveGenerator::generate_legal_moves(&mut Position::startpos());
+        let bm_depth2 = depth2_lines
+            .last()
+            .unwrap()
+            .strip_prefix("bestmove ")
+            .unwrap();
+        assert!(
+            start_legal.contains(&Move::from_usi(bm_depth2).expect("valid USI move")),
+            "bestmove from go depth 2 must be legal: {bm_depth2}"
+        );
+
+        fn extract_info_nodes(line: &str) -> u64 {
+            line.split_whitespace()
+                .skip_while(|&t| t != "nodes")
+                .nth(1)
+                .expect("info line must have nodes field")
+                .parse()
+                .expect("nodes must be integer")
+        }
+
+        // 5. go nodes 20 -> ノード上限内で合法手を返し、後続の go depth 2 へ漏洩しない
+        proc.send("position startpos");
+        proc.send("go nodes 20");
+        let nodes_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        for line in &nodes_lines {
+            if line.starts_with("info depth ") {
+                let nodes_val = extract_info_nodes(line);
+                assert!(
+                    nodes_val <= 20,
+                    "go nodes 20 must not report nodes > 20, got {nodes_val}"
+                );
+            }
+        }
+        let bm_nodes = nodes_lines
+            .last()
+            .unwrap()
+            .strip_prefix("bestmove ")
+            .unwrap();
+        assert!(
+            start_legal.contains(&Move::from_usi(bm_nodes).expect("valid USI move")),
+            "bestmove from go nodes 20 must be legal: {bm_nodes}"
+        );
+
+        proc.send("position startpos");
+        proc.send("go depth 2");
+        let post_nodes_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        let depth2_info = post_nodes_lines
+            .iter()
+            .find(|l| l.starts_with("info depth 2 "))
+            .expect("follow-up go depth 2 must reach depth 2 without leaked node cap");
+        let post_nodes_val = extract_info_nodes(depth2_info);
+        assert!(
+            post_nodes_val > 20,
+            "follow-up go depth 2 must search beyond prior 20-node limit (got {post_nodes_val})"
+        );
+
+        // 6. Threads > 1 でも go depth 1 が上限超過せず完了し、go nodes も厳密に予算内で完了する
+        proc.send("setoption name Threads value 2");
+        proc.send("isready");
+        proc.read_until(|l| l == "readyok", timeout);
+        proc.send("position startpos");
+        proc.send("go depth 1");
+        let threaded_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        assert!(
+            threaded_lines
+                .iter()
+                .any(|l| l.starts_with("info depth 1 ")),
+            "Threads=2 go depth 1 must complete depth 1, got: {:?}",
+            threaded_lines
+        );
+        assert!(
+            !threaded_lines
+                .iter()
+                .any(|l| l.starts_with("info depth 2 ")),
+            "Threads=2 go depth 1 must not exceed depth 1, got: {:?}",
+            threaded_lines
+        );
+
+        proc.send("position startpos");
+        proc.send("go nodes 20");
+        let threaded_nodes_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        for line in &threaded_nodes_lines {
+            if line.starts_with("info depth ") {
+                let nodes_val = extract_info_nodes(line);
+                assert!(
+                    nodes_val <= 20,
+                    "Threads=2 go nodes 20 must not report nodes > 20, got {nodes_val}"
+                );
+            }
+        }
+        let bm_threaded_nodes = threaded_nodes_lines
+            .last()
+            .unwrap()
+            .strip_prefix("bestmove ")
+            .unwrap();
+        assert!(
+            start_legal.contains(&Move::from_usi(bm_threaded_nodes).expect("valid USI move")),
+            "Threads=2 go nodes 20 must return legal move: {bm_threaded_nodes}"
+        );
+
+        // 7. 1手詰め局面: Threads=2 でも go nodes 1 は dfpn_precheck を経由せず、go mate は checkmate を即座に返す
+        proc.send("position sfen 4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 1");
+        proc.send("go nodes 1");
+        let mate_nodes_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        assert!(
+            !mate_nodes_lines
+                .iter()
+                .any(|l| l.starts_with("info score mate 1 pv ")),
+            "go nodes 1 must bypass dfpn_precheck, got: {:?}",
+            mate_nodes_lines
+        );
+        let mate_legal = MoveGenerator::generate_legal_moves(
+            &mut Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 1").unwrap(),
+        );
+        let bm_mate_nodes = mate_nodes_lines
+            .last()
+            .unwrap()
+            .strip_prefix("bestmove ")
+            .unwrap();
+        assert!(
+            mate_legal.contains(&Move::from_usi(bm_mate_nodes).expect("valid USI move")),
+            "go nodes 1 on mate position must return legal move: {bm_mate_nodes}"
+        );
+
+        proc.send("go mate");
+        let checkmate_lines = proc.read_until(|l| l.starts_with("checkmate "), timeout);
+        assert_eq!(
+            checkmate_lines.last().map(String::as_str),
+            Some("checkmate G*5b")
+        );
+
+        // 8. 詰みなし局面でも checkmate nomate がフラッシュ受信できる
+        proc.send("position sfen 4k4/9/9/9/9/9/9/9/4K4 b - 1");
+        proc.send("go mate");
+        let nomate_lines = proc.read_until(|l| l.starts_with("checkmate "), timeout);
+        assert_eq!(
+            nomate_lines.last().map(String::as_str),
+            Some("checkmate nomate")
+        );
+
+        // 9. quit で正常終了
+        proc.send("quit");
+        proc.stdin.take();
+        let status = proc.child.wait().expect("failed to wait for child exit");
+        assert!(status.success(), "engine must exit cleanly on quit");
+    }
 }

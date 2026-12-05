@@ -183,7 +183,7 @@ impl Position {
                 PieceType::Silver,
                 PieceType::Knight,
                 PieceType::Lance,
-                PieceType::Pawn
+                PieceType::Pawn,
             ] {
                 if let Some(h_idx) = pt.hand_index() {
                     let count = self.hand[color.index()][h_idx];
@@ -324,7 +324,7 @@ impl Position {
             (1, 0),
             (-1, 0),
             (-1, gold_fwd_dr),
-            (1, gold_fwd_dr)
+            (1, gold_fwd_dr),
         ];
         for (df, dr) in gold_dirs {
             if let Some(sq) = keys_sq.offset(df, dr)

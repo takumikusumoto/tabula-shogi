@@ -1,9 +1,7 @@
 use super::engine::{MATE_SCORE, SearchContext, SearchEngine};
 use super::ordering::MoveOrderer;
-use super::see::SEE;
 use crate::board::Position;
 use crate::movegen::MoveGenerator;
-use crate::types::Move;
 use std::sync::atomic::Ordering;
 
 /// 静止探索 (Quiescence Search) + SEE Pruning
@@ -20,47 +18,8 @@ pub(super) fn quiescence(
         return early_score;
     }
 
-    let in_check = pos.is_in_check(pos.side_to_move);
-
-    if in_check {
-        // 王手中の処理: stand-pat 禁止、全王手回避手を探索
-        let mut evasions = MoveGenerator::generate_evasions(pos);
-        if evasions.is_empty() {
-            // 回避手なし = 詰み
-            return -MATE_SCORE + (ply as i32);
-        }
-
-        MoveOrderer::order_moves(
-            &mut evasions,
-            pos,
-            None,
-            &[None, None],
-            None,
-            Some(&engine.history),
-        );
-
-        let mut best_score = -MATE_SCORE + (ply as i32);
-
-        for mv in evasions {
-            let score = engine.with_move(pos, mv, ply + 1, |eng, p| {
-                -quiescence(eng, p, -beta, -alpha, ply + 1, ctx)
-            });
-
-            if ctx.stop_flag.load(Ordering::Relaxed) {
-                return 0;
-            }
-
-            if score > best_score {
-                best_score = score;
-            }
-            if score >= beta {
-                return beta;
-            }
-            if score > alpha {
-                alpha = score;
-            }
-        }
-        return best_score;
+    if pos.is_in_check(pos.side_to_move) {
+        return quiescence_in_check(engine, pos, alpha, beta, ply, ctx);
     }
 
     // 王手されていない通常局面: 静的評価（立合いスコア）
@@ -72,31 +31,28 @@ pub(super) fn quiescence(
         alpha = stand_pat;
     }
 
-    // 取り合い（捕獲手および成り手）のみを生成
-    let all_moves = MoveGenerator::generate_legal_moves(pos);
-    let mut tactical_moves: Vec<Move> = all_moves
-        .into_iter()
-        .filter(|m| pos.board[m.to().index()].is_some() || m.is_promote())
-        .collect();
-
-    MoveOrderer::order_moves(
-        &mut tactical_moves,
+    // 取り合い（捕獲手および成り手）のみを駒打ち抜きで ply 別再利用バッファへ直接生成
+    MoveGenerator::generate_tactical_pseudo_legal_moves_into(pos, &mut engine.ply_raw_moves[ply]);
+    MoveOrderer::score_tactical_into(
+        &engine.ply_raw_moves[ply],
+        &mut engine.ply_scored_moves[ply],
         pos,
-        None,
-        &[None, None],
-        None,
-        Some(&engine.history),
     );
+    let move_len = engine.ply_scored_moves[ply].len();
 
-    for mv in tactical_moves {
-        // SEE Pruning: 駒取り手でSEE < 0（損な取り合い）はスキップ
-        if pos.board[mv.to().index()].is_some() && SEE::evaluate(pos, mv) < 0 {
-            continue;
+    for idx in 0..move_len {
+        let scored = MoveOrderer::pick_best(&mut engine.ply_scored_moves[ply], idx);
+        // SEE Pruning: score_tactical_into は SEE < 0 の駒取りに必ず負スコアを割り当てる
+        // pick_best は降順で返すため、最初の負スコア到達時点で残りの全手も SEE < 0
+        if scored.score < 0 {
+            break;
         }
 
-        let score = engine.with_move(pos, mv, ply + 1, |eng, p| {
+        let Some(score) = engine.with_pseudo_legal_move(pos, scored.mv, ply + 1, |eng, p| {
             -quiescence(eng, p, -beta, -alpha, ply + 1, ctx)
-        });
+        }) else {
+            continue;
+        };
 
         if ctx.stop_flag.load(Ordering::Relaxed) {
             return 0;
@@ -111,4 +67,59 @@ pub(super) fn quiescence(
     }
 
     alpha
+}
+
+/// 王手中の静止探索（非王手フレームからアウトライン化）: stand-pat 禁止、遅延合法性チェック付きで全回避手を探索
+#[inline(never)]
+fn quiescence_in_check(
+    engine: &mut SearchEngine,
+    pos: &mut Position,
+    mut alpha: i32,
+    beta: i32,
+    ply: usize,
+    ctx: &SearchContext,
+) -> i32 {
+    MoveGenerator::generate_pseudo_legal_moves_into(pos, &mut engine.ply_raw_moves[ply]);
+    MoveOrderer::score_into(
+        &engine.ply_raw_moves[ply],
+        &mut engine.ply_scored_moves[ply],
+        pos,
+        None,
+        &[None, None],
+        None,
+        Some(&engine.history),
+    );
+    let move_len = engine.ply_scored_moves[ply].len();
+
+    let mut best_score = -MATE_SCORE + (ply as i32);
+    let mut legal_moves = 0usize;
+
+    for idx in 0..move_len {
+        let scored = MoveOrderer::pick_best(&mut engine.ply_scored_moves[ply], idx);
+        let Some(score) = engine.with_pseudo_legal_move(pos, scored.mv, ply + 1, |eng, p| {
+            -quiescence(eng, p, -beta, -alpha, ply + 1, ctx)
+        }) else {
+            continue;
+        };
+        legal_moves += 1;
+
+        if ctx.stop_flag.load(Ordering::Relaxed) {
+            return 0;
+        }
+
+        if score > best_score {
+            best_score = score;
+        }
+        if score >= beta {
+            return beta;
+        }
+        if score > alpha {
+            alpha = score;
+        }
+    }
+
+    if legal_moves == 0 {
+        return -MATE_SCORE + (ply as i32);
+    }
+    best_score
 }

@@ -33,7 +33,7 @@ impl PieceType {
         PieceType::ProKnight,
         PieceType::ProSilver,
         PieceType::Horse,
-        PieceType::Dragon
+        PieceType::Dragon,
     ];
 
     pub const HAND_PIECES: [PieceType; 7] = [
@@ -43,7 +43,7 @@ impl PieceType {
         PieceType::Silver,
         PieceType::Gold,
         PieceType::Bishop,
-        PieceType::Rook
+        PieceType::Rook,
     ];
 
     #[inline(always)]

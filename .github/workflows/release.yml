@@ -57,7 +57,7 @@ jobs:
           echo "git_ref=refs/tags/$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Checkout target tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ steps.resolve.outputs.git_ref }}
 
@@ -142,7 +142,7 @@ jobs:
 
     steps:
       - name: Checkout target tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate.outputs.git_ref }}
 
@@ -227,13 +227,13 @@ jobs:
           echo "ASSET_PATH=$PKG_NAME.tar.gz" >> "$GITHUB_ENV"
 
       - name: Upload packaged asset
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-asset-${{ matrix.os }}
           path: ${{ env.ASSET_PATH }}
 
   publish-release:
-    name: Publish GitHub Release
+    name: Create Draft GitHub Release
     if: github.repository == 'takumikusumoto/tabula-shogi'
     needs: [validate, build-release]
     runs-on: ubuntu-latest
@@ -244,12 +244,12 @@ jobs:
 
     steps:
       - name: Checkout target tag for CHANGELOG.md
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate.outputs.git_ref }}
 
       - name: Download packaged assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-asset-*
           merge-multiple: true
@@ -347,22 +347,23 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish Release Atomically
+      - name: Verify Draft Release State (ADR-0008 Fail-Safe Stop)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ steps.create_release.outputs.id }}
-          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
-          MAKE_LATEST: ${{ needs.validate.outputs.make_latest }}
         run: |
           set -euo pipefail
           if [ -z "$RELEASE_ID" ]; then
             echo "Error: create_release did not output a release id." >&2
             exit 1
           fi
-          gh api \
-            --method PATCH \
+          IS_DRAFT=$(gh api \
             "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
-            -F draft=false \
-            -F "prerelease=${IS_PRERELEASE}" \
-            -f "make_latest=${MAKE_LATEST}" \
-            --jq '{id, tag_name, draft, prerelease, html_url}'
+            --jq '.draft')
+          if [ "$IS_DRAFT" != "true" ]; then
+            echo "Error: Expected Draft Release (draft=true), got draft=${IS_DRAFT}." >&2
+            exit 1
+          fi
+          gh api \
+            "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            --jq '{id, tag_name, draft, prerelease, html_url, assets: [.assets[].name]}'

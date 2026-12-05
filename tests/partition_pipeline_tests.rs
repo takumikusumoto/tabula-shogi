@@ -1,3 +1,6 @@
+mod common;
+
+use common::TestTempDir;
 use std::fs;
 use std::path::Path;
 use tabula_shogi::eval::halfkp::HalfKPEvaluator;
@@ -11,8 +14,8 @@ use tabula_shogi::selfplay::partition::{PartitionConfig, PartitionedSelfPlayMana
 
 #[test]
 fn test_partitioned_selfplay_generation_and_resume() {
-    let test_dir = "target/test_partition_selfplay";
-    let _ = fs::remove_dir_all(test_dir);
+    let temp = TestTempDir::new("partition_selfplay");
+    let test_dir = temp.path().to_str().expect("valid UTF-8 temp dir");
 
     let config = PartitionConfig {
         total_games: 4,
@@ -65,15 +68,12 @@ fn test_partitioned_selfplay_generation_and_resume() {
         "Both partitions must be skipped on resume"
     );
     assert_eq!(stats2.total_games_completed, 4);
-
-    let _ = fs::remove_dir_all(test_dir);
 }
 
 #[test]
 fn test_multi_partition_streaming_reader_across_boundaries() {
-    let test_dir = "target/test_multi_partition_reader";
-    let _ = fs::remove_dir_all(test_dir);
-    fs::create_dir_all(test_dir).unwrap();
+    let temp = TestTempDir::new("multi_partition_reader");
+    let test_dir = temp.path().to_str().expect("valid UTF-8 temp dir");
 
     // 2つのパーティションファイルにそれぞれ 3 件ずつのダミーレコードを作成
     let entries_part0 = vec![
@@ -158,15 +158,14 @@ fn test_multi_partition_streaming_reader_across_boundaries() {
     let batch1 = reader.next_batch().unwrap();
     assert!(batch1.is_some());
     assert_eq!(batch1.unwrap().len(), 2);
-
-    let _ = fs::remove_dir_all(test_dir);
 }
 
 #[test]
 fn test_halfkp_stream_training_integration() {
-    let test_dir = "target/test_stream_training_data";
-    let _ = fs::remove_dir_all(test_dir);
-    fs::create_dir_all(test_dir).unwrap();
+    let temp = TestTempDir::new("stream_training");
+    let data_dir = temp.file_path("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let test_dir = data_dir.as_str();
 
     // 局面エントリの作成
     let entries = vec![
@@ -195,10 +194,8 @@ fn test_halfkp_stream_training_integration() {
     DatasetHandler::append_to_file(tsv_path.to_str().unwrap(), &entries).unwrap();
     fs::write(done_path, "done").unwrap();
 
-    let model_path = "target/test_stream_model.bin";
-    let ckpt_path = "target/test_stream_ckpt.bin";
-    let _ = fs::remove_file(model_path);
-    let _ = fs::remove_file(ckpt_path);
+    let model_path = temp.file_path("test_stream_model.bin");
+    let ckpt_path = temp.file_path("test_stream_ckpt.bin");
 
     let config = HalfKPTrainSessionConfig {
         init: HalfKPInitPolicy::Fresh,
@@ -207,8 +204,8 @@ fn test_halfkp_stream_training_integration() {
         batch_size: 2,
         lr: 0.01,
         k: DEFAULT_SIGMOID_K,
-        model_output_path: Some(model_path.to_string()),
-        checkpoint_output_path: Some(ckpt_path.to_string()),
+        model_output_path: Some(model_path.clone()),
+        checkpoint_output_path: Some(ckpt_path.clone()),
         checkpoint_interval_batches: 1,
         persist_each_epoch: true,
     };
@@ -223,29 +220,22 @@ fn test_halfkp_stream_training_integration() {
     assert!(outcome.final_loss.total_loss > 0.0);
 
     // モデルファイルが正常に保存され、ロード可能であることを確認
-    assert!(Path::new(model_path).exists());
+    assert!(Path::new(&model_path).exists());
     let loaded_eval =
-        HalfKPEvaluator::load_from_file(model_path).expect("Failed to load trained model");
+        HalfKPEvaluator::load_from_file(&model_path).expect("Failed to load trained model");
     assert_eq!(loaded_eval.output_weights.len(), 256);
 
     // チェックポイントファイルが正常に保存され、検証可能であることを確認
-    assert!(Path::new(ckpt_path).exists());
-    let ckpt_summary = inspect_halfkp_checkpoint(ckpt_path).expect("Failed to inspect checkpoint");
+    assert!(Path::new(&ckpt_path).exists());
+    let ckpt_summary = inspect_halfkp_checkpoint(&ckpt_path).expect("Failed to inspect checkpoint");
     assert!(ckpt_summary.active_features > 0);
     assert!(ckpt_summary.total_feature_steps > 0);
-
-    // クリーンアップ
-    let _ = fs::remove_dir_all(test_dir);
-    let _ = fs::remove_file(model_path);
-    let _ = fs::remove_file(format!("{model_path}.bak"));
-    let _ = fs::remove_file(ckpt_path);
-    let _ = fs::remove_file(format!("{ckpt_path}.bak"));
 }
 
 #[test]
 fn test_partitioned_selfplay_resume_config_mismatch_invalidation() {
-    let test_dir = "target/test_config_mismatch";
-    let _ = fs::remove_dir_all(test_dir);
+    let temp = TestTempDir::new("config_mismatch");
+    let test_dir = temp.path().to_str().expect("valid UTF-8 temp dir");
 
     let mut config1 = PartitionConfig {
         total_games: 2,
@@ -284,19 +274,14 @@ fn test_partitioned_selfplay_resume_config_mismatch_invalidation() {
         stats2.skipped_partitions, 0,
         "Mismatched config must NOT be skipped"
     );
-
-    let _ = fs::remove_dir_all(test_dir);
 }
 
 #[test]
 fn test_checkpoint_atomic_save_and_backup() {
-    let ckpt_path = "target/test_atomic_ckpt.bin";
+    let temp = TestTempDir::new("atomic_ckpt");
+    let ckpt_path = temp.file_path("test_atomic_ckpt.bin");
     let bak_path = format!("{ckpt_path}.bak");
     let tmp_path = format!("{ckpt_path}.tmp");
-
-    let _ = fs::remove_file(ckpt_path);
-    let _ = fs::remove_file(&bak_path);
-    let _ = fs::remove_file(&tmp_path);
 
     let mut entries = vec![DatasetEntry {
         sfen: "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1".to_string(),
@@ -315,7 +300,7 @@ fn test_checkpoint_atomic_save_and_backup() {
             lr: 0.01,
             k: DEFAULT_SIGMOID_K,
             model_output_path: None,
-            checkpoint_output_path: Some(ckpt_path.to_string()),
+            checkpoint_output_path: Some(ckpt_path.clone()),
             checkpoint_interval_batches: 0,
             persist_each_epoch: false,
         },
@@ -325,18 +310,18 @@ fn test_checkpoint_atomic_save_and_backup() {
         },
     )
     .expect("First session save failed");
-    assert!(Path::new(ckpt_path).exists());
+    assert!(Path::new(&ckpt_path).exists());
     assert!(
         !Path::new(&tmp_path).exists(),
         ".tmp must not remain after successful save"
     );
-    let gen1 = inspect_halfkp_checkpoint(ckpt_path).unwrap();
+    let gen1 = inspect_halfkp_checkpoint(&ckpt_path).unwrap();
 
     // 2回目の保存: Resume してさらに学習・保存
     train_halfkp_session(
         HalfKPTrainSessionConfig {
             init: HalfKPInitPolicy::ResumeOrFresh {
-                checkpoint_path: ckpt_path.to_string(),
+                checkpoint_path: ckpt_path.clone(),
             },
             target: HalfKPTargetPolicy::OutcomeOnly,
             epochs: 1,
@@ -344,7 +329,7 @@ fn test_checkpoint_atomic_save_and_backup() {
             lr: 0.01,
             k: DEFAULT_SIGMOID_K,
             model_output_path: None,
-            checkpoint_output_path: Some(ckpt_path.to_string()),
+            checkpoint_output_path: Some(ckpt_path.clone()),
             checkpoint_interval_batches: 0,
             persist_each_epoch: false,
         },
@@ -356,25 +341,21 @@ fn test_checkpoint_atomic_save_and_backup() {
     .expect("Second session save failed");
 
     // 本番パスには最新世代、.bak には直前世代が存在することを検証
-    assert!(Path::new(ckpt_path).exists());
+    assert!(Path::new(&ckpt_path).exists());
     assert!(Path::new(&bak_path).exists(), ".bak backup must exist");
 
-    let gen2 = inspect_halfkp_checkpoint(ckpt_path).unwrap();
+    let gen2 = inspect_halfkp_checkpoint(&ckpt_path).unwrap();
     assert!(gen2.total_feature_steps > gen1.total_feature_steps);
 
     let loaded_bak = inspect_halfkp_checkpoint(&bak_path).unwrap();
     assert_eq!(loaded_bak.total_feature_steps, gen1.total_feature_steps);
     assert_eq!(loaded_bak.beta1_pow, gen1.beta1_pow);
-
-    let _ = fs::remove_file(ckpt_path);
-    let _ = fs::remove_file(&bak_path);
 }
 
 #[test]
 fn test_stream_trainer_input_validation_and_empty_guard() {
-    let test_dir = "target/test_validation_dummy";
-    let _ = fs::remove_dir_all(test_dir);
-    fs::create_dir_all(test_dir).unwrap();
+    let temp = TestTempDir::new("validation_dummy");
+    let test_dir = temp.path().to_str().expect("valid UTF-8 temp dir");
 
     let make_source = || HalfKPTrainSource::PartitionDir {
         data_dir: test_dir.to_string(),
@@ -460,6 +441,4 @@ fn test_stream_trainer_input_validation_and_empty_guard() {
         )
         .is_err()
     );
-
-    let _ = fs::remove_dir_all(test_dir);
 }

@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-05
+
+> **Note**: 本リリースは Stage B（普遍 αβ 探索骨格刷新）を反映したエンジン単独の Minor リリースであり、既定の評価関数は **HCE（手動評価関数）** で動作します。HalfKP（`TABU_HK2`）評価エンジンおよび自律学習パイプラインは完全内蔵されており、`models/best_halfkp.bin` を配置すると自動で読み込まれます。初代学習済み HalfKP 重みファイルは Stage C の SPRT 昇格完了後、**`v0.4.0`** にて OS 非依存の別アセットとして配布予定です。
+
+### Added
+
+- **普遍 αβ 探索骨格の刷新（Stage B・ADR-0010 準拠、5/7 施策を個別 SPRT 採択）**:
+  - 16B/entry 維持の 4-way バケット置換表世代管理・静的評価キャッシュ・PV 認識（`#15`）
+  - 先後分離・駒打ち対応 History / Killer / Countermove・Gravity/Malus 飽和更新・探索間減衰および USI 連続 `go` 引き継ぎ（`#16`）
+  - コンパイル時対数 LMR テーブル＋普遍 4 調整項（PV・王手・Killer/Countermove・線形 History、`#17`）
+  - 前方枝刈り（RFP / Futility / SEE）の PV・非詰み・王手手保護ガード整理＋cp 定数ゼロの単純 LMP（`#18`）
+  - 無条件 Recapture Extension の全面撤廃と Check Extension 安全上限（`depth < 20 && ply < 32`）の明文化（`#21`）
+  - **多層累積検証（`#22`・HCE・Clean Baseline 対比・異常終局 0 件）**: STC（`10s+0.1s`）**`+248.55 Elo`**・LTC（`60s+0.6s`, ADR-0009）**`+290.80 Elo`**・秒読み `3000ms` **`+322.47 Elo`**（全ゲート H1 通過・正のスケーリング確認）。`bench --depth 8` は HCE でノード `-95.31%`・所要時間 **17.9 倍高速化**（`48.476s → 2.706s`）、HalfKP（`built-in`）でノード `-90.15%`・**5.3 倍高速化**、Warm-TT（`bench --warm` HCE）でノード `-66.90%`・**2.9 倍高速化**を達成。
+- **バイナリ間 USI 対局検証基盤（`usi-match`）**: 先後交代ペア並列対戦（フィッシャー／秒読み／固定ノード／固定深さ）、厳密裁定と異常プロセス復旧・再現診断、SPRT 早期停止、`--max-faults` Fail-Closed 停止、原子的 `--summary-json` 出力を追加（`#8`〜`#12`）。
+- **USI 制御・`bench` 監査機能の拡張**: USI `OwnBook` オプション・`go nodes`・`go depth` 対応（`#9`）に加え、`bench` コマンドへ連続手ウォーム TT 監査モード（`--warm`）・`--hash`・`--verbose`・`--position` 単一局面指定を追加。
+
+### Fixed
+
+- 探索部で片側連続王手の 4 回千日手を通常引き分け（`0`）として評価していた不具合を修正し、反則負けとして正確に評価・回避するよう改善（Null Move サブツリー境界保護付き）。
+- 時間制限探索における `dfpn_precheck` の時間・中断上限欠如およびフィッシャー着手前残り時間上限の算出不具合を修正。
+- `Move::from_usi` の非 ASCII 入力パニックおよび末尾余剰文字許容を修正。
+
 ## [0.2.0] - 2026-11-26
 
 > **Note**: 本リリースの同梱バイナリは **HCE（手動評価関数）** が既定で動作します。HalfKP 評価エンジンおよび自律学習パイプライン（`loop` / `export-halfkp`）は完全内蔵されており、`models/best_halfkp.bin`（`TABU_HK2` 形式）を配置すると自動で読み込まれます。学習済み HalfKP 重みファイルは SPRT 昇格完了後に OS 非依存の別アセットとして配布予定です。
