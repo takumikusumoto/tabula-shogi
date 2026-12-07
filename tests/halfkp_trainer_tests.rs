@@ -328,3 +328,181 @@ fn test_halfkp_session_validation_guards() {
     let err = inspect_halfkp_checkpoint(&bad_ckpt).expect_err("Corrupt checkpoint must fail");
     assert!(err.contains("file size mismatch"));
 }
+
+#[test]
+fn test_halfkp_session_hidden_activation_telemetry_detects_dormant_and_saturated_neurons() {
+    use tabula_shogi::eval::halfkp::{HALFKP_FEATURE_SCALE, HALFKP_HIDDEN_SIZE, HALFKP_INPUT_SIZE};
+
+    // Build a deterministic evaluator with zero feature weights and controlled biases:
+    // - 0..32: strongly negative -> always 0 (dormant) on both mover & opponent halves (64 neurons)
+    // - 32..64: strongly positive -> always 64 (upper-saturated) on both halves (64 neurons)
+    // - 64..128: active midpoint 32.0 -> neither dormant nor upper-saturated (128 neurons)
+    let mut eval = HalfKPEvaluator {
+        feature_weights: vec![[0i16; HALFKP_HIDDEN_SIZE]; HALFKP_INPUT_SIZE],
+        feature_biases: [(32 * HALFKP_FEATURE_SCALE) as i16; HALFKP_HIDDEN_SIZE],
+        output_weights: [0i16; HALFKP_HIDDEN_SIZE * 2],
+        output_bias: 0,
+    };
+    for b in &mut eval.feature_biases[0..32] {
+        *b = (-100 * HALFKP_FEATURE_SCALE) as i16;
+    }
+    for b in &mut eval.feature_biases[32..64] {
+        *b = (200 * HALFKP_FEATURE_SCALE) as i16;
+    }
+
+    let ws = TestTempDir::new("hkp_telemetry");
+    let absent_ckpt = ws.file_path("nonexistent_ckpt.bin");
+    let mut entries = vec![startpos_entry(0, 0.5); 6];
+    let outcome = train_halfkp_session(
+        HalfKPTrainSessionConfig {
+            init: HalfKPInitPolicy::ResumeOrWarmStart {
+                checkpoint_path: absent_ckpt,
+                evaluator: &eval,
+            },
+            target: HalfKPTargetPolicy::OutcomeOnly,
+            epochs: 1,
+            batch_size: 3,
+            lr: 1e-6,
+            k: DEFAULT_SIGMOID_K,
+            model_output_path: None,
+            checkpoint_output_path: None,
+            checkpoint_interval_batches: 0,
+            persist_each_epoch: false,
+        },
+        HalfKPTrainSource::InMemory {
+            entries: &mut entries,
+            shuffle_seed: 9,
+        },
+    )
+    .expect("Telemetry session must succeed");
+
+    let telemetry = outcome.hidden_activation;
+    assert_eq!(telemetry.total_neurons, HALFKP_HIDDEN_SIZE * 2);
+    assert_eq!(telemetry.samples_observed, 6);
+    assert_eq!(telemetry.dormant_neurons, 64);
+    assert_eq!(telemetry.saturated_neurons, 64);
+    assert!((telemetry.dormant_rate - 0.25).abs() < 1e-6);
+    assert!((telemetry.saturated_rate - 0.25).abs() < 1e-6);
+}
+
+#[test]
+fn test_halfkp_session_persists_checkpoint_before_model_export() {
+    let ws = TestTempDir::new("hkp_persist_order");
+
+    // Case A: checkpoint path valid, model path is an existing directory (fails on model save)
+    // -> checkpoint must already be persisted before model save fails.
+    let ckpt_a = ws.file_path("case_a_ckpt.bin");
+    let unwritable_model_dir = ws.file_path("model_is_dir");
+    fs::create_dir_all(&unwritable_model_dir).unwrap();
+
+    let mut entries = vec![startpos_entry(150, 1.0); 2];
+    let err_a = train_halfkp_session(
+        HalfKPTrainSessionConfig {
+            init: HalfKPInitPolicy::Fresh,
+            target: HalfKPTargetPolicy::OutcomeOnly,
+            epochs: 1,
+            batch_size: 2,
+            lr: 0.01,
+            k: DEFAULT_SIGMOID_K,
+            model_output_path: Some(unwritable_model_dir),
+            checkpoint_output_path: Some(ckpt_a.clone()),
+            checkpoint_interval_batches: 0,
+            persist_each_epoch: false,
+        },
+        HalfKPTrainSource::InMemory {
+            entries: &mut entries,
+            shuffle_seed: 1,
+        },
+    )
+    .expect_err("Session must fail closed when model output path is unwritable");
+    assert!(
+        err_a.contains("exported model"),
+        "Error should point to model save failure: {err_a}"
+    );
+    assert!(
+        Path::new(&ckpt_a).exists(),
+        "Training Checkpoint must be saved before Evaluation Model export"
+    );
+    inspect_halfkp_checkpoint(&ckpt_a).expect("Persisted checkpoint must be valid");
+
+    // Case B: checkpoint path is an existing directory (fails on checkpoint save), model path valid
+    // -> model must NOT be written because checkpoint save failed first.
+    let unwritable_ckpt_dir = ws.file_path("ckpt_is_dir");
+    fs::create_dir_all(&unwritable_ckpt_dir).unwrap();
+    let model_b = ws.file_path("case_b_model.bin");
+
+    let err_b = train_halfkp_session(
+        HalfKPTrainSessionConfig {
+            init: HalfKPInitPolicy::Fresh,
+            target: HalfKPTargetPolicy::OutcomeOnly,
+            epochs: 1,
+            batch_size: 2,
+            lr: 0.01,
+            k: DEFAULT_SIGMOID_K,
+            model_output_path: Some(model_b.clone()),
+            checkpoint_output_path: Some(unwritable_ckpt_dir),
+            checkpoint_interval_batches: 0,
+            persist_each_epoch: false,
+        },
+        HalfKPTrainSource::InMemory {
+            entries: &mut entries,
+            shuffle_seed: 2,
+        },
+    )
+    .expect_err("Session must fail closed when checkpoint path is unwritable");
+    assert!(
+        err_b.contains("training checkpoint"),
+        "Error should point to checkpoint save failure: {err_b}"
+    );
+    assert!(
+        !Path::new(&model_b).exists(),
+        "Evaluation Model must not be saved when checkpoint persistence fails first"
+    );
+}
+
+#[test]
+fn test_halfkp_post_step_weight_clamping_prevents_quantization_saturation() {
+    let ws = TestTempDir::new("hkp_weight_clamp");
+    let ckpt_path = ws.file_path("clamped_ckpt.bin");
+    let model_path = ws.file_path("clamped_model.bin");
+
+    let mut entries = vec![startpos_entry(2500, 1.0); 4];
+    train_halfkp_session(
+        HalfKPTrainSessionConfig {
+            init: HalfKPInitPolicy::Fresh,
+            target: HalfKPTargetPolicy::OutcomeOnly,
+            epochs: 20,
+            batch_size: 2,
+            lr: 25.0,
+            k: DEFAULT_SIGMOID_K,
+            model_output_path: None,
+            checkpoint_output_path: Some(ckpt_path.clone()),
+            checkpoint_interval_batches: 0,
+            persist_each_epoch: false,
+        },
+        HalfKPTrainSource::InMemory {
+            entries: &mut entries,
+            shuffle_seed: 11,
+        },
+    )
+    .expect("Aggressive LR training with post-step clamping must succeed");
+
+    let report = export_halfkp_checkpoint(&ckpt_path, &model_path, 32)
+        .expect("Export from clamped checkpoint must succeed");
+    assert_eq!(
+        report.quantization.feature_saturations, 0,
+        "Post-step clamping must prevent feature weight saturation"
+    );
+    assert_eq!(
+        report.quantization.feature_bias_saturations, 0,
+        "Post-step clamping must prevent feature bias saturation"
+    );
+    assert_eq!(
+        report.quantization.output_saturations, 0,
+        "Post-step clamping must prevent output weight saturation"
+    );
+    assert!(
+        !report.quantization.output_bias_saturated,
+        "Post-step clamping must prevent output bias saturation"
+    );
+}

@@ -121,11 +121,13 @@ fn test_autonomous_loop_single_iteration() {
             threads: 2,
             depth: 1,
             min_promotion_games: 20,
+            ..Default::default()
         },
         training: LoopTrainingParams {
             epochs: 2,
             lr: 0.01,
             batch_size: 16,
+            ..Default::default()
         },
         paths: LoopStoragePaths {
             state_path: state_path.clone(),

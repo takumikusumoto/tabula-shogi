@@ -8,11 +8,19 @@ pub mod relabel;
 
 pub use config::SelfPlayConfig;
 pub use csa::CsaSerializer;
-pub use dataset::{DatasetBatchReader, DatasetEntry, DatasetHandler};
-pub use game::{GameRecord, GameResult, GameRunner, PlyRecord, SimpleRng};
+pub use dataset::{
+    DatasetBatchReader, DatasetEntry, DatasetHandler, is_hygienic_quiet_entry,
+    is_relabel_candidate_quiet, is_tactical_move,
+};
+pub use game::{
+    DEFAULT_SELFPLAY_MAX_NODES, GameRecord, GameResult, GameRunner, PlyRecord, SimpleRng,
+};
 pub use manager::{SelfPlayManager, SelfPlayStats};
 pub use partition::{PartitionConfig, PartitionedSelfPlayManager, PartitionedSessionStats};
-pub use relabel::relabel_deep;
+pub use relabel::{
+    DEFAULT_RELABEL_MAX_NODES, RELABEL_MAX_ABS_EVAL_CP, RelabelConfig, RelabelReport,
+    compute_relabel_min_accept_depth, relabel_deep, relabel_deep_with_config,
+};
 
 /// CLI引数をパースして自己対局を実行
 pub fn run_cli(args: &[String]) {

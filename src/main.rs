@@ -441,9 +441,10 @@ fn run_benchmark(args: &[String]) {
         .get_value::<usize>("--hash", None)
         .unwrap_or(if warm { 16 } else { 64 })
         .max(1);
-    let eval_desc = parser
-        .get_string("--eval", None)
-        .unwrap_or_else(|| "HCE".to_string());
+    let eval_desc = extract_eval_arg(args).unwrap_or_else(|e| {
+        eprintln!("Error: {e}");
+        std::process::exit(1);
+    });
     let (eval_label, eval_mode) = parse_eval_mode(&eval_desc);
 
     let mut engine = SearchEngine::new(hash_mb).with_eval_mode(eval_mode);
@@ -551,6 +552,33 @@ fn run_benchmark(args: &[String]) {
     );
 }
 
+fn extract_eval_arg(args: &[String]) -> Result<String, String> {
+    let mut selected: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--eval" {
+            let Some(val) = args.get(i + 1) else {
+                return Err("--eval requires a value (fail-closed).".to_string());
+            };
+            if val.trim().is_empty() || val.starts_with('-') {
+                return Err("--eval requires a non-empty value (fail-closed).".to_string());
+            }
+            selected = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--eval=") {
+            if val.trim().is_empty() {
+                return Err("--eval value must not be empty (fail-closed).".to_string());
+            }
+            selected = Some(val.to_string());
+        }
+        i += 1;
+    }
+    Ok(selected.unwrap_or_else(|| "HCE".to_string()))
+}
+
 fn parse_eval_mode(desc: &str) -> (String, tabula_shogi::eval::EvalMode) {
     tabula_shogi::eval::EvalMode::resolve_spec(desc).unwrap_or_else(|e| {
         eprintln!("Error: {e}");
@@ -612,105 +640,24 @@ fn run_match(args: &[String]) {
 }
 
 fn run_loop(args: &[String]) {
-    use tabula_shogi::arena::{LoopConfig, SelfImprovementLoop};
+    use tabula_shogi::arena::{
+        LoopCliAction, SelfImprovementLoop, loop_help_text, parse_loop_cli_args,
+    };
 
-    let parser = ArgParser::new(args);
-    if parser.has_flag("--help", Some("-h")) {
-        println!("TabulaShogi Autonomous Self-Improvement Loop (HalfKP)");
-        println!("USAGE:\n    tabula-shogi loop [OPTIONS]");
-        println!("OPTIONS:");
-        println!("    -i, --iterations <N>    Number of improvement generations [default: 3]");
-        println!("    -g, --games <N>         Self-play games per generation [default: 120]");
-        println!("    -p, --eval-pairs <N>    Evaluation game pairs per generation [default: 15]");
-        println!("    -t, --threads <T>       Worker threads [default: 2]");
-        println!("    -d, --depth <D>         Search depth [default: 2]");
-        println!("    -e, --epochs <E>        HalfKP training epochs per generation [default: 3]");
-        println!("        --lr <FLOAT>        Learning rate [default: 0.001]");
-        println!("    -b, --batch-size <N>    Mini-batch size [default: 1024]");
-        println!(
-            "        --data <PATH>       Path to cumulative training dataset [default: data/loop_dataset.tsv]"
-        );
-        println!(
-            "        --deep-data <PATH>  Path to deep distilled position pool [default: data/deep_dataset.tsv]"
-        );
-        println!(
-            "        --best <PATH>       Path to best model binary [default: models/best_halfkp.bin]"
-        );
-        println!(
-            "        --candidate <PATH>  Path to candidate model binary [default: models/candidate_halfkp.bin]"
-        );
-        println!(
-            "        --candidate-ckpt <PATH> Path to candidate checkpoint [default: models/candidate_halfkp_ckpt.bin]"
-        );
-        println!(
-            "        --min-games <N>     Minimum evaluation games for promotion [default: 20]"
-        );
-        println!(
-            "        --summary <PATH>    Path to CSV progress summary log [default: data/loop_summary.csv]"
-        );
-        println!("        --start-iter <N>    Explicit generation starting number");
-        println!(
-            "        --state <PATH>      Path to generation state file [default: data/loop_state.txt]"
-        );
-        return;
-    }
-
-    let mut config = LoopConfig::default();
-    if let Some(val) = parser.get_value("--iterations", Some("-i")) {
-        config.iterations = val;
-    }
-    if let Some(val) = parser.get_value("--games", Some("-g")) {
-        config.games_per_iteration = val;
-    }
-    if let Some(val) = parser.get_value("--eval-pairs", Some("-p")) {
-        config.arena.eval_pairs = val;
-    }
-    if let Some(val) = parser.get_value("--threads", Some("-t")) {
-        config.arena.threads = val;
-    }
-    if let Some(val) = parser.get_value("--depth", Some("-d")) {
-        config.arena.depth = val;
-    }
-    if let Some(val) = parser.get_value("--epochs", Some("-e")) {
-        config.training.epochs = val;
-    }
-    if let Some(val) = parser.get_value("--lr", None) {
-        config.training.lr = val;
-    }
-    if let Some(val) = parser.get_value("--batch-size", Some("-b")) {
-        config.training.batch_size = val;
-    }
-    if let Some(val) = parser.get_string("--data", None) {
-        config.paths.data_path = val;
-    }
-    if let Some(val) = parser.get_string("--deep-data", None) {
-        config.paths.deep_data_path = val;
-    }
-    if let Some(val) = parser.get_string("--best", None) {
-        config.paths.best_model_path = val;
-    }
-    if let Some(val) = parser.get_string("--candidate", None) {
-        config.paths.candidate_model_path = val;
-    }
-    if let Some(val) = parser.get_string("--candidate-ckpt", None) {
-        config.paths.candidate_ckpt_path = val;
-    }
-    if let Some(val) = parser.get_value("--min-games", None) {
-        config.arena.min_promotion_games = val;
-    }
-    if let Some(val) = parser.get_string("--summary", None) {
-        config.paths.summary_path = val;
-    }
-    if let Some(val) = parser.get_value("--start-iter", None) {
-        config.start_iteration = Some(val);
-    }
-    if let Some(val) = parser.get_string("--state", None) {
-        config.paths.state_path = val;
-    }
-
-    if let Err(e) = SelfImprovementLoop::run(&config) {
-        eprintln!("{e}");
-        std::process::exit(1);
+    match parse_loop_cli_args(args) {
+        Ok(LoopCliAction::Help) => {
+            print!("{}", loop_help_text());
+        }
+        Ok(LoopCliAction::Run(config)) => {
+            if let Err(e) = SelfImprovementLoop::run(&config) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -744,7 +691,10 @@ Run 'tabula-shogi <COMMAND> --help' for details on a specific command.
 
 #[cfg(test)]
 mod tests {
-    use super::{BENCH_POSITIONS, WARM_BENCH_MOVES, run_bench_search, select_bench_positions};
+    use super::{
+        BENCH_POSITIONS, WARM_BENCH_MOVES, extract_eval_arg, run_bench_search,
+        select_bench_positions,
+    };
     use tabula_shogi::board::Position;
     use tabula_shogi::movegen::MoveGenerator;
     use tabula_shogi::search::SearchEngine;
@@ -796,5 +746,37 @@ mod tests {
 
         assert_eq!(verbose_res, quiet_res);
         assert_eq!(verbose_nodes, quiet_nodes);
+    }
+
+    #[test]
+    fn extract_eval_arg_rejects_missing_empty_flag_and_trailing_malformed_values() {
+        let to_args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(extract_eval_arg(&to_args(&[])).unwrap(), "HCE");
+        assert_eq!(
+            extract_eval_arg(&to_args(&["--eval", "HalfKP:model.bin"])).unwrap(),
+            "HalfKP:model.bin"
+        );
+        assert_eq!(
+            extract_eval_arg(&to_args(&["--eval=HCE", "--eval", "HalfKP"])).unwrap(),
+            "HalfKP"
+        );
+
+        for bad in [
+            &["--eval"][..],
+            &["--eval", ""][..],
+            &["--eval", "   "][..],
+            &["--eval="][..],
+            &["--eval=   "][..],
+            &["--eval", "--depth", "1"][..],
+            &["--eval", "HCE", "--eval="][..],
+            &["--eval=HCE", "--eval"][..],
+        ] {
+            assert!(
+                extract_eval_arg(&to_args(bad)).is_err(),
+                "expected fail-closed error for args {:?}",
+                bad
+            );
+        }
     }
 }

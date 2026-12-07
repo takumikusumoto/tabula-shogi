@@ -1,8 +1,9 @@
 use super::parse::UsiCommand;
 use crate::board::Position;
-use crate::eval::EvalMode;
+use crate::eval::{EvalMode, sha256};
 use crate::search::{SearchEngine, TimeControl};
 use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -19,6 +20,84 @@ enum ActiveSearch {
     Mate(thread::JoinHandle<()>),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoadedHalfKPInfo {
+    path: String,
+    hash8: String,
+}
+
+pub const DEFAULT_HALFKP_REL_PATH: &str = "models/best_halfkp.bin";
+const DEFAULT_NNUE_REL_PATH: &str = "models/nnue.bin";
+
+#[derive(Debug)]
+struct DefaultHalfKPLoad {
+    mode: EvalMode,
+    path: String,
+    digest: [u8; 32],
+}
+
+#[derive(Debug)]
+struct DefaultHalfKPError {
+    attempted_path: String,
+    message: String,
+}
+
+fn probe_halfkp_stage(
+    path: &Path,
+    display: String,
+) -> Result<Option<DefaultHalfKPLoad>, DefaultHalfKPError> {
+    match EvalMode::load_if_exists_halfkp_with_sha256(path) {
+        Ok(Some((mode, digest))) => Ok(Some(DefaultHalfKPLoad {
+            mode,
+            path: display,
+            digest,
+        })),
+        Ok(None) => Ok(None),
+        Err(message) => Err(DefaultHalfKPError {
+            attempted_path: display,
+            message,
+        }),
+    }
+}
+
+/// 2-stage default HalfKP model lookup without `fs::canonicalize()` (avoids Windows `\\?\` prefix traps):
+/// 1. CWD-relative `models/best_halfkp.bin`
+/// 2. `exe_dir.join("models").join("best_halfkp.bin")` only when Stage 1 is strictly `NotFound`.
+///
+/// Fail-closed: if Stage 1 exists and fails inspection/validation, returns `Err` immediately without
+/// falling through to Stage 2. If `exe_path` is `None` (e.g. `current_exe()` failed) or lacks a
+/// non-empty parent directory, treats Stage 2 as absent (`Ok(None)`) without panicking.
+fn load_default_halfkp_two_stage(
+    cwd_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+) -> Result<Option<DefaultHalfKPLoad>, DefaultHalfKPError> {
+    let (stage1_path, stage1_display) = match cwd_dir {
+        Some(dir) => {
+            let p = dir.join("models").join("best_halfkp.bin");
+            let d = p.display().to_string();
+            (p, d)
+        }
+        None => (
+            PathBuf::from(DEFAULT_HALFKP_REL_PATH),
+            DEFAULT_HALFKP_REL_PATH.to_string(),
+        ),
+    };
+    if let Some(loaded) = probe_halfkp_stage(&stage1_path, stage1_display)? {
+        return Ok(Some(loaded));
+    }
+
+    let Some(exe_dir) = exe_path
+        .and_then(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let stage2_path = exe_dir.join("models").join("best_halfkp.bin");
+    let stage2_display = stage2_path.display().to_string();
+    probe_halfkp_stage(&stage2_path, stage2_display)
+}
+
 pub struct UsiHandler {
     pos: Position,
     engine: Option<SearchEngine>,
@@ -29,6 +108,9 @@ pub struct UsiHandler {
     stop_flag: Arc<AtomicBool>,
     active_search: Option<ActiveSearch>,
     halfkp_path: String,
+    halfkp_path_explicit: bool,
+    loaded_halfkp: Option<LoadedHalfKPInfo>,
+    exe_path: Option<PathBuf>,
     nnue_path: String,
 }
 
@@ -43,14 +125,32 @@ pub const DEFAULT_THREADS: usize = 1;
 
 impl UsiHandler {
     pub fn new() -> Self {
-        let halfkp_path = "models/best_halfkp.bin".to_string();
-        let nnue_path = "models/nnue.bin".to_string();
-        let initial_eval = match EvalMode::load_if_exists_halfkp(&halfkp_path) {
-            Ok(Some(mode)) => mode,
+        Self::new_with_paths(None, std::env::current_exe().ok())
+    }
+
+    /// Constructs a `UsiHandler` using optional explicit working directory and executable path for
+    /// 2-stage default model lookup. Passing `exe_path = None` exercises the fail-closed
+    /// `current_exe()`-failure fallback cleanly without panicking.
+    pub fn new_with_paths(cwd_dir: Option<&Path>, exe_path: Option<PathBuf>) -> Self {
+        let mut halfkp_path = DEFAULT_HALFKP_REL_PATH.to_string();
+        let nnue_path = DEFAULT_NNUE_REL_PATH.to_string();
+        let mut loaded_halfkp = None;
+
+        let initial_eval = match load_default_halfkp_two_stage(cwd_dir, exe_path.as_deref()) {
+            Ok(Some(loaded)) => {
+                let hash8 = sha256::short_hex8(&loaded.digest);
+                halfkp_path = loaded.path.clone();
+                loaded_halfkp = Some(LoadedHalfKPInfo {
+                    path: loaded.path,
+                    hash8,
+                });
+                loaded.mode
+            }
             Ok(None) => EvalMode::Hce,
-            Err(e) => {
+            Err(err) => {
                 eprintln!(
-                    "Error loading default HalfKP file '{halfkp_path}': {e}. Starting in HCE mode (fail-closed)."
+                    "Error loading default HalfKP file '{}': {}. Starting in HCE mode (fail-closed).",
+                    err.attempted_path, err.message
                 );
                 EvalMode::Hce
             }
@@ -68,6 +168,9 @@ impl UsiHandler {
             stop_flag: Arc::new(AtomicBool::new(false)),
             active_search: None,
             halfkp_path,
+            halfkp_path_explicit: false,
+            loaded_halfkp,
+            exe_path,
             nnue_path,
         }
     }
@@ -101,8 +204,11 @@ impl UsiHandler {
                 println!(
                     "option name Eval_Type type combo default {default_eval} var HalfKP var HCE var NNUE"
                 );
-                println!("option name HalfKP_File type string default models/best_halfkp.bin");
+                println!("option name HalfKP_File type string default {DEFAULT_HALFKP_REL_PATH}");
                 println!("option name NNUE_File type string default <empty>");
+                if let Some(info) = &self.loaded_halfkp {
+                    println!("info string Loaded HalfKP: {} ({})", info.path, info.hash8);
+                }
                 println_and_flush("usiok");
             }
             UsiCommand::IsReady => {
@@ -133,43 +239,30 @@ impl UsiHandler {
                     }
                 } else if name.eq_ignore_ascii_case("eval_type") {
                     if value.eq_ignore_ascii_case("halfkp") {
-                        self.switch_neural_eval_mode(
-                            "HalfKP",
-                            &self.halfkp_path.clone(),
-                            EvalMode::load_if_exists_halfkp,
-                            EvalMode::builtin_halfkp,
-                        );
+                        self.switch_to_halfkp_eval_mode();
                     } else if value.eq_ignore_ascii_case("nnue") {
-                        self.switch_neural_eval_mode(
-                            "NNUE",
-                            &self.nnue_path.clone(),
-                            EvalMode::load_if_exists_nnue,
-                            EvalMode::builtin_nnue,
-                        );
+                        self.switch_to_nnue_eval_mode();
                     } else {
+                        self.loaded_halfkp = None;
                         self.set_eval_mode(EvalMode::Hce);
-                        println!("info string Evaluation mode switched to HCE");
+                        println_and_flush("info string Evaluation mode switched to HCE");
                     }
                 } else if name.eq_ignore_ascii_case("halfkp_file") {
-                    self.halfkp_path = value.clone();
-                    match EvalMode::load_halfkp(&value) {
-                        Ok(mode) => {
-                            self.set_eval_mode(mode);
-                            println!("info string Loaded HalfKP weights from {value}");
-                        }
-                        Err(e) => {
-                            eprintln!("Error loading HalfKP file '{value}': {e}");
-                        }
-                    }
+                    self.apply_halfkp_file_option(&value);
                 } else if name.eq_ignore_ascii_case("nnue_file") {
                     self.nnue_path = value.clone();
                     match EvalMode::load_nnue(&value) {
                         Ok(mode) => {
+                            self.loaded_halfkp = None;
                             self.set_eval_mode(mode);
-                            println!("info string Loaded NNUE weights from {value}");
+                            println_and_flush(&format!(
+                                "info string Loaded NNUE weights from {value}"
+                            ));
                         }
                         Err(e) => {
-                            eprintln!("Error loading NNUE file '{value}': {e}");
+                            eprintln!(
+                                "Error loading NNUE file '{value}': {e}. Evaluation mode unchanged (fail-closed)."
+                            );
                         }
                     }
                 }
@@ -290,27 +383,120 @@ impl UsiHandler {
             .expect("SearchEngine must be initialized after reclaim")
     }
 
-    fn switch_neural_eval_mode(
+    fn commit_loaded_halfkp(
         &mut self,
-        label: &str,
-        path: &str,
-        loader: fn(&str) -> Result<Option<EvalMode>, String>,
-        builtin: fn() -> EvalMode,
+        mode: EvalMode,
+        path: String,
+        digest: [u8; 32],
+        explicit: bool,
     ) {
-        match loader(path) {
-            Ok(Some(mode)) => {
-                self.set_eval_mode(mode);
-                println!("info string Evaluation mode switched to {label} ({path})");
+        let hash8 = sha256::short_hex8(&digest);
+        self.halfkp_path = path.clone();
+        self.halfkp_path_explicit = explicit;
+        self.loaded_halfkp = Some(LoadedHalfKPInfo {
+            path: path.clone(),
+            hash8: hash8.clone(),
+        });
+        self.set_eval_mode(mode);
+        println_and_flush(&format!("info string Loaded HalfKP: {path} ({hash8})"));
+    }
+
+    fn apply_halfkp_file_option(&mut self, value: &str) {
+        if value == DEFAULT_HALFKP_REL_PATH {
+            match load_default_halfkp_two_stage(None, self.exe_path.as_deref()) {
+                Ok(Some(loaded)) => {
+                    self.commit_loaded_halfkp(loaded.mode, loaded.path, loaded.digest, false);
+                }
+                Ok(None) => {
+                    self.halfkp_path = value.to_string();
+                    self.halfkp_path_explicit = true;
+                    eprintln!(
+                        "Error loading HalfKP file '{value}': file not found in CWD or executable directory. Evaluation mode unchanged (fail-closed)."
+                    );
+                }
+                Err(err) => {
+                    self.halfkp_path = err.attempted_path.clone();
+                    self.halfkp_path_explicit = false;
+                    eprintln!(
+                        "Error loading HalfKP file '{}': {}. Evaluation mode unchanged (fail-closed).",
+                        err.attempted_path, err.message
+                    );
+                }
+            }
+            return;
+        }
+
+        match EvalMode::load_halfkp_with_sha256(value) {
+            Ok((mode, digest)) => {
+                self.commit_loaded_halfkp(mode, value.to_string(), digest, true);
+            }
+            Err(e) => {
+                self.halfkp_path = value.to_string();
+                self.halfkp_path_explicit = true;
+                eprintln!(
+                    "Error loading HalfKP file '{value}': {e}. Evaluation mode unchanged (fail-closed)."
+                );
+            }
+        }
+    }
+
+    fn switch_to_halfkp_eval_mode(&mut self) {
+        if self.halfkp_path_explicit {
+            let path = self.halfkp_path.clone();
+            match EvalMode::load_halfkp_with_sha256(&path) {
+                Ok((mode, digest)) => {
+                    self.commit_loaded_halfkp(mode, path, digest, true);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "Error loading HalfKP file '{path}': {e}. Evaluation mode unchanged (fail-closed)."
+                    );
+                }
+            }
+            return;
+        }
+
+        match load_default_halfkp_two_stage(None, self.exe_path.as_deref()) {
+            Ok(Some(loaded)) => {
+                self.commit_loaded_halfkp(loaded.mode, loaded.path, loaded.digest, false);
             }
             Ok(None) => {
-                self.set_eval_mode(builtin());
-                println!(
-                    "info string Evaluation mode switched to built-in {label} (no file at {path})"
+                self.loaded_halfkp = None;
+                self.set_eval_mode(EvalMode::builtin_halfkp());
+                println_and_flush(&format!(
+                    "info string Evaluation mode switched to built-in HalfKP (no file at {})",
+                    self.halfkp_path
+                ));
+            }
+            Err(err) => {
+                eprintln!(
+                    "Error loading HalfKP file '{}': {}. Evaluation mode unchanged (fail-closed).",
+                    err.attempted_path, err.message
                 );
+            }
+        }
+    }
+
+    fn switch_to_nnue_eval_mode(&mut self) {
+        let path = self.nnue_path.clone();
+        match EvalMode::load_if_exists_nnue(&path) {
+            Ok(Some(mode)) => {
+                self.loaded_halfkp = None;
+                self.set_eval_mode(mode);
+                println_and_flush(&format!(
+                    "info string Evaluation mode switched to NNUE ({path})"
+                ));
+            }
+            Ok(None) => {
+                self.loaded_halfkp = None;
+                self.set_eval_mode(EvalMode::builtin_nnue());
+                println_and_flush(&format!(
+                    "info string Evaluation mode switched to built-in NNUE (no file at {path})"
+                ));
             }
             Err(e) => {
                 eprintln!(
-                    "Error loading {label} file '{path}': {e}. Evaluation mode unchanged (fail-closed)."
+                    "Error loading NNUE file '{path}': {e}. Evaluation mode unchanged (fail-closed)."
                 );
             }
         }
@@ -559,5 +745,64 @@ mod tests {
         assert!(!eng_hash.has_nonzero_counter_moves());
         assert_eq!(eng_hash.tt.generation(), 0);
         assert!(!handler.use_book());
+    }
+
+    #[test]
+    fn two_stage_default_probe_handles_missing_current_exe_and_corrupt_stage1_fail_closed() {
+        use crate::eval::HalfKPEvaluator;
+        use std::fs;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DIR_COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "tabula_usi_two_stage_unit_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let empty_cwd = root.join("empty_cwd");
+        let corrupt_cwd = root.join("corrupt_cwd");
+        let exe_dir = root.join("exe_dir");
+        fs::create_dir_all(&empty_cwd).unwrap();
+        fs::create_dir_all(corrupt_cwd.join("models")).unwrap();
+        fs::create_dir_all(exe_dir.join("models")).unwrap();
+
+        let fake_exe = exe_dir.join("tabula-shogi");
+        let stage2_model = exe_dir.join("models").join("best_halfkp.bin");
+        HalfKPEvaluator::new()
+            .save_to_file(&stage2_model.to_string_lossy())
+            .unwrap();
+
+        // 1. current_exe() failure (None) or parentless path must not panic and must return Ok(None)
+        assert!(
+            load_default_halfkp_two_stage(Some(&empty_cwd), None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            load_default_halfkp_two_stage(Some(&empty_cwd), Some(Path::new("tabula-shogi")))
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Stage 2 succeeds when Stage 1 is absent
+        let loaded = load_default_halfkp_two_stage(Some(&empty_cwd), Some(&fake_exe))
+            .ok()
+            .flatten()
+            .expect("Stage 2 model next to executable must be loaded");
+        assert_eq!(loaded.path, stage2_model.display().to_string());
+
+        // 3. Corrupt Stage 1 fails closed immediately without falling through to valid Stage 2
+        fs::write(corrupt_cwd.join("models").join("best_halfkp.bin"), b"BAD").unwrap();
+        let err = match load_default_halfkp_two_stage(Some(&corrupt_cwd), Some(&fake_exe)) {
+            Err(err) => err,
+            Ok(_) => {
+                panic!("corrupt Stage 1 must fail closed rather than falling through to Stage 2")
+            }
+        };
+        assert!(err.attempted_path.contains("corrupt_cwd"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

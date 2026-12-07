@@ -1,9 +1,17 @@
 use crate::board::Position;
+use crate::eval::sha256::{HashingReader, SHA256_STREAM_CHUNK_BYTES};
 use crate::types::{Color, Move, Piece, PieceType, Square};
 use std::io::{self, BufReader, Read, Write};
+use std::path::Path;
 
 pub const HALFKP_PIECE_SIZE: usize = 81 * 28 + 7 * 2 * 18; // 2,520
 pub const HALFKP_INPUT_SIZE: usize = 81 * HALFKP_PIECE_SIZE; // 81 * 2,520 = 204,120
+/// Number of virtual piece-type factor buckets derived from `piece_feat` (`0..HALFKP_PIECE_SIZE`):
+/// `0..28` = board pieces (`14` own + `14` opponent piece types, square-independent),
+/// `28..42` = hand pieces (`7` own + `7` opponent hand piece types, count-independent).
+pub const HALFKP_PTYPE_SIZE: usize = 28 + 14;
+const HALFKP_BOARD_PIECE_FEATURES: usize = 81 * 28;
+const HALFKP_HAND_SIDE_STRIDE: usize = 7 * 18;
 pub const HALFKP_HIDDEN_SIZE: usize = 128;
 
 const LCG_MULTIPLIER: u64 = 6_364_136_223_846_793_005;
@@ -24,6 +32,13 @@ pub const HALFKP_OUTPUT_DIVISOR: i64 =
 
 pub const HALFKP_MAGIC: &[u8; 8] = b"TABU_HK2";
 pub const HALFKP_LEGACY_MAGIC: &[u8; 8] = b"TABU_HKP";
+/// Exact byte length of a valid `TABU_HK2` quantized HalfKP Evaluation Model file (`52,255,508` bytes).
+pub const HALFKP_EXPECTED_FILE_BYTES: u64 = (16
+    + HALFKP_INPUT_SIZE * HALFKP_HIDDEN_SIZE * 2
+    + HALFKP_HIDDEN_SIZE * 2
+    + (HALFKP_HIDDEN_SIZE * 2) * 2
+    + 4) as u64;
+const _: () = assert!(HALFKP_EXPECTED_FILE_BYTES == 52_255_508);
 pub const MAX_EVAL_CP: i32 = 27_000;
 pub const RESIDUAL_BOUND_CP: i32 = 25_000;
 
@@ -81,6 +96,11 @@ impl Default for HalfKPEvaluator {
 }
 
 impl HalfKPEvaluator {
+    /// Deterministic zero-mean symmetric small Q6 initial feature weight (`-8..=+8`,
+    /// i.e. `±0.125` in float, std `≈ 0.0765`). Across ~38 active Shogi features with
+    /// `feature_biases = 0`, initial pre-activations span `0.0 ± 0.47` so ~50% of neurons
+    /// activate positively and ~50% clip at `0` from step 1 (true non-linear specialization
+    /// without rank-1 collapse or large unseen-feature noise).
     #[inline(always)]
     pub(crate) fn initial_feature_weight(feat: usize, hidden: usize) -> i16 {
         let h = ((feat as u64)
@@ -88,7 +108,43 @@ impl HalfKPEvaluator {
             .wrapping_add((hidden as u64).wrapping_mul(0x9e3779b97f4a7c15))
             .wrapping_add(LCG_ADDEND)
             >> 33) as i32;
-        (((h % 3) - 1) * HALFKP_FEATURE_SCALE) as i16
+        (h.rem_euclid(17) - 8) as i16
+    }
+
+    /// Deterministic zero-sum continuous initial Q9 output weight in `[-4.0, -0.5] U [+0.5, +4.0]`
+    /// (`±256..=±2048` Q9) with independent mover (`0..128`) and opponent (`128..256`) magnitudes
+    /// and signs.
+    ///
+    /// - Mover half pairs `(i, i ^ 1)` and opponent half pairs `(j, j ^ 64)` with opposite signs,
+    ///   guaranteeing exact zero-sum on both halves (`startpos ≈ 0 cp`) while giving every hidden
+    ///   neuron a distinct `(ow_mover[i], ow_opp[i])` tuple (`++`, `+-`, `-+`, `--` ~25% each) to
+    ///   break symmetry and prevent neuron collapse.
+    #[inline(always)]
+    pub(crate) fn initial_output_weight(idx: usize) -> i16 {
+        let min_mag = (HALFKP_OUTPUT_SCALE / 2) as u64; // 0.5 in Q9 (256)
+        let max_mag = (HALFKP_OUTPUT_SCALE * 4) as u64; // 4.0 in Q9 (2048)
+        let span = max_mag - min_mag + 1;
+        let (seed, is_second_of_pair) = if idx < HALFKP_HIDDEN_SIZE {
+            let pair_id = (idx >> 1) as u64;
+            let h = pair_id
+                .wrapping_mul(LCG_MULTIPLIER)
+                .wrapping_add(0x9e3779b97f4a7c15);
+            (h, (idx & 1) != 0)
+        } else {
+            let j = idx - HALFKP_HIDDEN_SIZE;
+            let pair_id = (j & (HALFKP_HIDDEN_SIZE / 2 - 1)) as u64;
+            let h = pair_id
+                .wrapping_mul(LCG_MULTIPLIER)
+                .wrapping_add(0xd1b54a32d192ed03);
+            (h, j >= HALFKP_HIDDEN_SIZE / 2)
+        };
+        let mag = (min_mag + ((seed >> 33) % span)) as i16;
+        let base_neg = ((seed >> 62) & 1) != 0;
+        if base_neg ^ is_second_of_pair {
+            -mag
+        } else {
+            mag
+        }
     }
 
     #[inline]
@@ -105,11 +161,14 @@ impl HalfKPEvaluator {
             .clamp(i32::MIN as f32, i32::MAX as f32) as i32
     }
 
-    /// 決定論的サンプリングによる初期化
+    /// 決定論的サンプリングによる初期化 (標準 NNUE 準拠: `feature_biases = 0`)
     pub fn new() -> Self {
         let mut feature_weights = vec![[0i16; HALFKP_HIDDEN_SIZE]; HALFKP_INPUT_SIZE];
-        let feature_biases = [(32 * HALFKP_FEATURE_SCALE) as i16; HALFKP_HIDDEN_SIZE];
-        let output_weights = [0i16; HALFKP_HIDDEN_SIZE * 2];
+        let feature_biases = [0i16; HALFKP_HIDDEN_SIZE];
+        let mut output_weights = [0i16; HALFKP_HIDDEN_SIZE * 2];
+        for (i, w) in output_weights.iter_mut().enumerate() {
+            *w = Self::initial_output_weight(i);
+        }
         let output_bias = 0i32;
 
         for (feat, weights_slice) in feature_weights.iter_mut().enumerate() {
@@ -193,6 +252,20 @@ impl HalfKPEvaluator {
         let color_offset = if is_self { 0 } else { 7 * 18 };
         let h_idx = pt.hand_index().unwrap_or(0);
         base + color_offset + h_idx * 18 + count_idx
+    }
+
+    /// Maps a king-independent `piece_feat` (`0..HALFKP_PIECE_SIZE`) to its shared piece-type
+    /// factor bucket (`0..HALFKP_PTYPE_SIZE`) for training-only Virtual Factorizer coalescing.
+    #[inline(always)]
+    pub const fn piece_type_factor_index(piece_feat: usize) -> usize {
+        if piece_feat < HALFKP_BOARD_PIECE_FEATURES {
+            piece_feat % 28
+        } else {
+            let hand_rel = piece_feat - HALFKP_BOARD_PIECE_FEATURES;
+            let is_opp = hand_rel / HALFKP_HAND_SIDE_STRIDE;
+            let hand_piece_kind = (hand_rel % HALFKP_HAND_SIDE_STRIDE) / 18;
+            28 + is_opp * 7 + hand_piece_kind
+        }
     }
 
     /// 局面から指定視点のアクティブな HalfKP 特徴量インデックス一覧を抽出
@@ -457,21 +530,35 @@ impl HalfKPEvaluator {
         })
     }
 
-    /// バイナリファイルからストリーミング読み込み (ピークメモリ ~50 MiB)
+    /// バイナリファイルから 64 KiB ストリーミング読み込み（ピークメモリ ~50 MiB）
     pub fn load_from_file(path: &str) -> Result<Self, String> {
-        let file = std::fs::File::open(path)
-            .map_err(|e| format!("Failed to read HalfKP file '{path}': {e}"))?;
-        let file_len = file
-            .metadata()
-            .map_err(|e| format!("Failed to read HalfKP file metadata '{path}': {e}"))?
-            .len();
+        Self::load_from_file_with_sha256(path).map(|(eval, _)| eval)
+    }
 
-        let mut reader = BufReader::new(file);
+    /// バイナリファイルから 64 KiB チャンクの 1 パスストリーミングで読み込みつつ、
+    /// マジック（`TABU_HK2`）・次元・厳密バイトサイズ（`52,255,508` B）・SHA-256 を同時検証する（`fs::canonicalize()` 不使用）。
+    pub fn load_from_file_with_sha256(path: impl AsRef<Path>) -> Result<(Self, [u8; 32]), String> {
+        let path = path.as_ref();
+        let display = path.display();
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("Failed to read HalfKP file '{display}': {e}"))?;
+        let metadata = file
+            .metadata()
+            .map_err(|e| format!("Failed to read HalfKP file metadata '{display}': {e}"))?;
+        if !metadata.is_file() {
+            return Err(format!(
+                "HalfKP path '{display}' is not a regular file (fail-closed)"
+            ));
+        }
+        let file_len = metadata.len();
+
+        let mut reader =
+            BufReader::with_capacity(SHA256_STREAM_CHUNK_BYTES, HashingReader::new(file));
         let mut magic = [0u8; 8];
         if file_len >= HALFKP_LEGACY_MAGIC.len() as u64 {
             reader
                 .read_exact(&mut magic)
-                .map_err(|e| format!("Failed to read HalfKP magic header from '{path}': {e}"))?;
+                .map_err(|e| format!("Failed to read HalfKP magic header from '{display}': {e}"))?;
             if &magic == HALFKP_LEGACY_MAGIC {
                 return Err(
                     "Legacy HalfKP format TABU_HKP is not supported by the scaled evaluator; re-export the original float checkpoint with `tabula-shogi export-halfkp`"
@@ -480,15 +567,9 @@ impl HalfKPEvaluator {
             }
         }
 
-        let expected_len = (16
-            + HALFKP_INPUT_SIZE * HALFKP_HIDDEN_SIZE * 2
-            + HALFKP_HIDDEN_SIZE * 2
-            + (HALFKP_HIDDEN_SIZE * 2) * 2
-            + 4) as u64;
-        if file_len != expected_len {
+        if file_len != HALFKP_EXPECTED_FILE_BYTES {
             return Err(format!(
-                "HalfKP file size mismatch: got {} bytes, expected {} bytes",
-                file_len, expected_len
+                "HalfKP file size mismatch: got {file_len} bytes, expected {HALFKP_EXPECTED_FILE_BYTES} bytes"
             ));
         }
         if &magic != HALFKP_MAGIC {
@@ -498,16 +579,17 @@ impl HalfKPEvaluator {
             ));
         }
 
-        let read_u32 = |r: &mut BufReader<std::fs::File>| -> Result<u32, String> {
+        type StreamReader = BufReader<HashingReader<std::fs::File>>;
+        let read_u32 = |r: &mut StreamReader| -> Result<u32, String> {
             let mut buf = [0u8; 4];
             r.read_exact(&mut buf)
-                .map_err(|e| format!("Failed to read HalfKP u32 from '{path}': {e}"))?;
+                .map_err(|e| format!("Failed to read HalfKP u32 from '{display}': {e}"))?;
             Ok(u32::from_le_bytes(buf))
         };
-        let read_i32 = |r: &mut BufReader<std::fs::File>| -> Result<i32, String> {
+        let read_i32 = |r: &mut StreamReader| -> Result<i32, String> {
             let mut buf = [0u8; 4];
             r.read_exact(&mut buf)
-                .map_err(|e| format!("Failed to read HalfKP i32 from '{path}': {e}"))?;
+                .map_err(|e| format!("Failed to read HalfKP i32 from '{display}': {e}"))?;
             Ok(i32::from_le_bytes(buf))
         };
 
@@ -522,9 +604,9 @@ impl HalfKPEvaluator {
         let mut row_bytes = [0u8; HALFKP_HIDDEN_SIZE * 2];
         let mut feature_weights = Vec::with_capacity(HALFKP_INPUT_SIZE);
         for _ in 0..HALFKP_INPUT_SIZE {
-            reader
-                .read_exact(&mut row_bytes)
-                .map_err(|e| format!("Failed to read HalfKP feature weights from '{path}': {e}"))?;
+            reader.read_exact(&mut row_bytes).map_err(|e| {
+                format!("Failed to read HalfKP feature weights from '{display}': {e}")
+            })?;
             let mut row = [0i16; HALFKP_HIDDEN_SIZE];
             let (chunks, _) = row_bytes.as_chunks::<2>();
             for (dst, &chunk) in row.iter_mut().zip(chunks) {
@@ -535,7 +617,7 @@ impl HalfKPEvaluator {
 
         reader
             .read_exact(&mut row_bytes)
-            .map_err(|e| format!("Failed to read HalfKP feature biases from '{path}': {e}"))?;
+            .map_err(|e| format!("Failed to read HalfKP feature biases from '{display}': {e}"))?;
         let mut feature_biases = [0i16; HALFKP_HIDDEN_SIZE];
         let (bias_chunks, _) = row_bytes.as_chunks::<2>();
         for (dst, &chunk) in feature_biases.iter_mut().zip(bias_chunks) {
@@ -545,7 +627,7 @@ impl HalfKPEvaluator {
         let mut out_bytes = [0u8; HALFKP_HIDDEN_SIZE * 4];
         reader
             .read_exact(&mut out_bytes)
-            .map_err(|e| format!("Failed to read HalfKP output weights from '{path}': {e}"))?;
+            .map_err(|e| format!("Failed to read HalfKP output weights from '{display}': {e}"))?;
         let mut output_weights = [0i16; HALFKP_HIDDEN_SIZE * 2];
         let (out_chunks, _) = out_bytes.as_chunks::<2>();
         for (dst, &chunk) in output_weights.iter_mut().zip(out_chunks) {
@@ -554,11 +636,31 @@ impl HalfKPEvaluator {
 
         let output_bias = read_i32(&mut reader)?;
 
-        Ok(HalfKPEvaluator {
-            feature_weights,
-            feature_biases,
-            output_weights,
-            output_bias,
-        })
+        let mut trailing = [0u8; 1];
+        let extra = reader
+            .read(&mut trailing)
+            .map_err(|e| format!("Failed to verify EOF on HalfKP file '{display}': {e}"))?;
+        if extra != 0 {
+            return Err(format!(
+                "HalfKP file size mismatch: unexpected trailing bytes beyond {HALFKP_EXPECTED_FILE_BYTES} bytes in '{display}'"
+            ));
+        }
+
+        let (sha256, bytes_read) = reader.into_inner().into_digest();
+        if bytes_read != HALFKP_EXPECTED_FILE_BYTES {
+            return Err(format!(
+                "HalfKP file size mismatch: read {bytes_read} bytes, expected {HALFKP_EXPECTED_FILE_BYTES} bytes"
+            ));
+        }
+
+        Ok((
+            HalfKPEvaluator {
+                feature_weights,
+                feature_biases,
+                output_weights,
+                output_bias,
+            },
+            sha256,
+        ))
     }
 }

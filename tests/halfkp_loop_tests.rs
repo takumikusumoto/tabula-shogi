@@ -33,11 +33,13 @@ fn test_halfkp_autonomous_loop_single_iteration() {
             threads: 2,
             depth: 1,
             min_promotion_games: 20,
+            ..Default::default()
         },
         training: LoopTrainingParams {
             epochs: 2,
             lr: 0.001,
             batch_size: 16,
+            ..Default::default()
         },
         paths: LoopStoragePaths {
             state_path: state_path.clone(),
@@ -144,11 +146,13 @@ fn test_halfkp_loop_memory_release_and_checkpoint_continuation() {
             threads: 2,
             depth: 1,
             min_promotion_games: 20,
+            ..Default::default()
         },
         training: LoopTrainingParams {
             epochs: 1,
             lr: 0.001,
             batch_size: 16,
+            ..Default::default()
         },
         paths: LoopStoragePaths {
             state_path: state_path.clone(),
@@ -199,11 +203,13 @@ fn test_halfkp_loop_fails_closed_on_corrupt_checkpoint() {
             threads: 1,
             depth: 1,
             min_promotion_games: 20,
+            ..Default::default()
         },
         training: LoopTrainingParams {
             epochs: 1,
             lr: 0.001,
             batch_size: 16,
+            ..Default::default()
         },
         paths: LoopStoragePaths {
             state_path: ws.file_path("state.txt"),
@@ -238,11 +244,13 @@ fn test_halfkp_loop_rejects_best_and_checkpoint_path_collision() {
             threads: 1,
             depth: 1,
             min_promotion_games: 20,
+            ..Default::default()
         },
         training: LoopTrainingParams {
             epochs: 1,
             lr: 0.001,
             batch_size: 16,
+            ..Default::default()
         },
         paths: LoopStoragePaths {
             state_path: ws.file_path("state.txt"),
@@ -414,11 +422,13 @@ fn test_halfkp_loop_fails_closed_on_unwritable_deep_pool() {
             threads: 1,
             depth: 1,
             min_promotion_games: 20,
+            ..Default::default()
         },
         training: LoopTrainingParams {
             epochs: 1,
             lr: 0.001,
             batch_size: 16,
+            ..Default::default()
         },
         paths: LoopStoragePaths {
             state_path: ws.file_path("state.txt"),
@@ -461,5 +471,461 @@ fn test_relabel_deep_with_halfkp_champion() {
     assert_ne!(
         entries[0].score, 9999,
         "Score must be re-evaluated using HalfKP model"
+    );
+}
+
+#[test]
+fn test_relabel_deep_min_accept_depth_and_hygiene_filters() {
+    use tabula_shogi::board::Position;
+    use tabula_shogi::selfplay::{
+        RELABEL_MAX_ABS_EVAL_CP, RelabelConfig, compute_relabel_min_accept_depth,
+        relabel_deep_with_config,
+    };
+
+    // min_accept_depth boundary rules
+    assert_eq!(compute_relabel_min_accept_depth(4, 2), 3);
+    assert_eq!(compute_relabel_min_accept_depth(5, 3), 4);
+    assert_eq!(compute_relabel_min_accept_depth(6, 4), 5);
+    assert_eq!(compute_relabel_min_accept_depth(3, 3), 3);
+    assert_eq!(compute_relabel_min_accept_depth(1, 2), 1);
+    assert_eq!(compute_relabel_min_accept_depth(2, 0), 1);
+
+    let start_sfen = Position::startpos().to_sfen();
+    // Black king on 5i in check from White rook on 5h (White king on 5a not in check)
+    let in_check_sfen = "4k4/9/9/9/9/9/9/4r4/4K4 b - 1".to_string();
+    let in_check_pos = Position::from_sfen(&in_check_sfen).unwrap();
+    assert!(in_check_pos.is_in_check(in_check_pos.side_to_move));
+    assert!(!in_check_pos.is_in_check(in_check_pos.side_to_move.opposite()));
+
+    // 1-ply mate position (not in check, MateProven / mate score)
+    let mate_sfen = "4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 30".to_string();
+    let mate_pos = Position::from_sfen(&mate_sfen).unwrap();
+    assert!(!mate_pos.is_in_check(mate_pos.side_to_move));
+
+    // Extreme material advantage (> 3000 cp) without check or drop explosion
+    let extreme_sfen = "4k4/9/9/9/9/9/2R3R2/1B5B1/LNSGKGSNL b - 1".to_string();
+    let extreme_pos = Position::from_sfen(&extreme_sfen).unwrap();
+    assert!(!extreme_pos.is_in_check(extreme_pos.side_to_move));
+    assert!(
+        tabula_shogi::eval::Evaluator::evaluate(&extreme_pos) > RELABEL_MAX_ABS_EVAL_CP,
+        "fixture must exceed RELABEL_MAX_ABS_EVAL_CP"
+    );
+
+    let mut entries = vec![
+        DatasetEntry {
+            sfen: start_sfen.clone(),
+            score: 111,
+            result: 0.5,
+            move_usi: "7g7f".to_string(),
+        },
+        DatasetEntry {
+            sfen: in_check_sfen,
+            score: 222,
+            result: 0.5,
+            move_usi: "5i4h".to_string(),
+        },
+        DatasetEntry {
+            sfen: mate_sfen,
+            score: 333,
+            result: 1.0,
+            move_usi: "G*5b".to_string(),
+        },
+        DatasetEntry {
+            sfen: extreme_sfen,
+            score: 444,
+            result: 1.0,
+            move_usi: "7g7f".to_string(),
+        },
+        DatasetEntry {
+            sfen: "not-a-valid-sfen".to_string(),
+            score: 555,
+            result: 0.5,
+            move_usi: "7g7f".to_string(),
+        },
+    ];
+
+    let cfg = RelabelConfig {
+        depth: 2,
+        selfplay_depth: 1,
+        max_nodes: 30_000,
+        threads: 4,
+        max_abs_eval_cp: RELABEL_MAX_ABS_EVAL_CP,
+    };
+    let count = entries.len();
+    let report = relabel_deep_with_config(&mut entries, count, &cfg, &EvalMode::Hce);
+
+    assert_eq!(report.attempted, 5);
+    assert_eq!(report.min_accept_depth, 2);
+    assert_eq!(report.full, 1, "only startpos must be accepted as full");
+    assert_eq!(report.salvaged, 0);
+    assert_eq!(report.entries.len(), 1);
+    assert_eq!(report.entries[0].sfen, start_sfen);
+    assert!(report.entries[0].score.abs() <= RELABEL_MAX_ABS_EVAL_CP);
+    assert_eq!(report.discarded, 4);
+    assert_eq!(report.discarded_in_check, 1);
+    assert_eq!(report.discarded_extreme_eval, 2);
+    assert_eq!(report.discarded_invalid_sfen, 1);
+    assert_eq!(
+        report.full + report.salvaged + report.discarded,
+        report.attempted
+    );
+
+    // Discarded entries must NOT have their original scores overwritten
+    assert_eq!(entries[1].score, 222);
+    assert_eq!(entries[2].score, 333);
+    assert_eq!(entries[3].score, 444);
+    assert_eq!(entries[4].score, 555);
+}
+
+#[test]
+fn test_relabel_deep_aborted_salvage_vs_discard() {
+    use tabula_shogi::board::Position;
+    use tabula_shogi::search::SearchEngine;
+    use tabula_shogi::selfplay::{
+        RELABEL_MAX_ABS_EVAL_CP, RelabelConfig, relabel_deep_with_config,
+    };
+
+    let mut pos = Position::startpos();
+    let start_sfen = pos.to_sfen();
+
+    // Measure exact nodes needed for depth 2 vs depth 5 on startpos so the salvage test is deterministic.
+    let mut probe = SearchEngine::new(4).with_use_book(false);
+    let _ = probe.search_fixed_depth_outcome(&mut pos, 2);
+    let depth2_nodes = probe.nodes();
+    probe.clear();
+    let _ = probe.search_fixed_depth_outcome(&mut pos, 5);
+    let depth5_nodes = probe.nodes();
+    assert!(
+        depth5_nodes > depth2_nodes + 100,
+        "depth 5 ({depth5_nodes}) should require significantly more nodes than depth 2 ({depth2_nodes})"
+    );
+    let salvage_budget = depth2_nodes.saturating_add(50);
+
+    // Case 1: Aborted after completing depth >= min_accept_depth (2) -> salvaged
+    let mut entries = vec![DatasetEntry {
+        sfen: start_sfen.clone(),
+        score: 7777,
+        result: 0.5,
+        move_usi: "7g7f".to_string(),
+    }];
+    let cfg_salvage = RelabelConfig {
+        depth: 5,
+        selfplay_depth: 1, // min_accept_depth = 2
+        max_nodes: salvage_budget,
+        threads: 2,
+        max_abs_eval_cp: RELABEL_MAX_ABS_EVAL_CP,
+    };
+    let report = relabel_deep_with_config(&mut entries, 1, &cfg_salvage, &EvalMode::Hce);
+    assert_eq!(report.min_accept_depth, 2);
+    assert_eq!(report.full, 0);
+    assert_eq!(report.salvaged, 1);
+    assert_eq!(report.discarded, 0);
+    assert_eq!(report.entries.len(), 1);
+    assert_ne!(entries[0].score, 7777);
+
+    // Case 2: Aborted before reaching min_accept_depth (max_nodes = 1) -> discarded
+    let mut entries_discard = vec![DatasetEntry {
+        sfen: start_sfen,
+        score: 8888,
+        result: 0.5,
+        move_usi: "7g7f".to_string(),
+    }];
+    let cfg_discard = RelabelConfig {
+        depth: 5,
+        selfplay_depth: 3, // min_accept_depth = 4
+        max_nodes: 1,
+        threads: 2,
+        max_abs_eval_cp: RELABEL_MAX_ABS_EVAL_CP,
+    };
+    let report_discard =
+        relabel_deep_with_config(&mut entries_discard, 1, &cfg_discard, &EvalMode::Hce);
+    assert_eq!(report_discard.min_accept_depth, 4);
+    assert_eq!(report_discard.full, 0);
+    assert_eq!(report_discard.salvaged, 0);
+    assert_eq!(report_discard.discarded, 1);
+    assert_eq!(report_discard.discarded_incomplete, 1);
+    assert!(report_discard.entries.is_empty());
+    assert_eq!(entries_discard[0].score, 8888);
+}
+
+#[test]
+fn test_loop_cli_parses_defaults_and_ten_new_knobs() {
+    use tabula_shogi::arena::{
+        DEFAULT_ARENA_TT_MB, DEFAULT_SPRT_ELO0, DEFAULT_SPRT_ELO1, DISTILLATION_TEACHER_WEIGHT,
+        LoopCliAction, MAX_DATASET_SAMPLE_LIMIT, MAX_IIZ_RELABEL_PER_GEN, parse_loop_cli_args,
+    };
+    use tabula_shogi::selfplay::DEFAULT_RELABEL_MAX_NODES;
+
+    // 1. Empty args preserve exact backward-compatible defaults
+    let default_action = parse_loop_cli_args(&[]).expect("empty args must parse to defaults");
+    let LoopCliAction::Run(default_cfg) = default_action else {
+        panic!("expected Run action");
+    };
+    assert_eq!(default_cfg.iterations, 3);
+    assert_eq!(default_cfg.games_per_iteration, 120);
+    assert_eq!(default_cfg.arena.eval_pairs, 15);
+    assert_eq!(default_cfg.arena.max_eval_pairs, None);
+    assert_eq!(default_cfg.arena.effective_max_eval_pairs(), 45);
+    assert_eq!(default_cfg.arena.threads, 2);
+    assert_eq!(default_cfg.arena.depth, 2);
+    assert_eq!(default_cfg.arena.arena_depth, None);
+    assert_eq!(default_cfg.arena.effective_arena_depth(), 2);
+    assert_eq!(default_cfg.arena.arena_tt_mb, DEFAULT_ARENA_TT_MB);
+    assert_eq!(default_cfg.arena.sprt_elo0, DEFAULT_SPRT_ELO0);
+    assert_eq!(default_cfg.arena.sprt_elo1, DEFAULT_SPRT_ELO1);
+    assert_eq!(default_cfg.arena.min_promotion_games, 20);
+    assert_eq!(default_cfg.training.epochs, 3);
+    assert!((default_cfg.training.lr - 0.001).abs() < 1e-7);
+    assert_eq!(default_cfg.training.batch_size, 1024);
+    assert_eq!(default_cfg.training.relabel_count, MAX_IIZ_RELABEL_PER_GEN);
+    assert_eq!(default_cfg.training.relabel_depth, None);
+    assert_eq!(default_cfg.training.effective_relabel_depth(2), 4);
+    assert_eq!(
+        default_cfg.training.relabel_max_nodes,
+        DEFAULT_RELABEL_MAX_NODES
+    );
+    assert_eq!(
+        default_cfg.training.max_dataset_samples,
+        MAX_DATASET_SAMPLE_LIMIT
+    );
+    assert!((default_cfg.training.teacher_weight - DISTILLATION_TEACHER_WEIGHT).abs() < 1e-7);
+
+    // 2. All 10 new knobs parse accurately
+    let args: Vec<String> = [
+        "--relabel-count",
+        "1234",
+        "--relabel-depth",
+        "6",
+        "--relabel-max-nodes",
+        "50000",
+        "--max-dataset-samples",
+        "80000",
+        "--teacher-weight",
+        "0.75",
+        "--arena-depth",
+        "4",
+        "--sprt-elo0",
+        "-5.0",
+        "--sprt-elo1",
+        "35.0",
+        "--max-eval-pairs",
+        "250",
+        "--arena-tt-mb",
+        "32",
+        "--eval-pairs",
+        "30",
+        "--depth",
+        "3",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let LoopCliAction::Run(cfg) =
+        parse_loop_cli_args(&args).expect("valid 10 knobs must parse cleanly")
+    else {
+        panic!("expected Run action");
+    };
+    assert_eq!(cfg.training.relabel_count, 1234);
+    assert_eq!(cfg.training.relabel_depth, Some(6));
+    assert_eq!(cfg.training.effective_relabel_depth(cfg.arena.depth), 6);
+    assert_eq!(cfg.training.relabel_max_nodes, 50_000);
+    assert_eq!(cfg.training.max_dataset_samples, 80_000);
+    assert!((cfg.training.teacher_weight - 0.75).abs() < 1e-6);
+    assert_eq!(cfg.arena.arena_depth, Some(4));
+    assert_eq!(cfg.arena.effective_arena_depth(), 4);
+    assert_eq!(cfg.arena.sprt_elo0, -5.0);
+    assert_eq!(cfg.arena.sprt_elo1, 35.0);
+    assert_eq!(cfg.arena.max_eval_pairs, Some(250));
+    assert_eq!(cfg.arena.effective_max_eval_pairs(), 250);
+    assert_eq!(cfg.arena.arena_tt_mb, 32);
+
+    // 3. relabel_count == 0 allows relabel_max_nodes == 0
+    let zero_relabel_args: Vec<String> = ["--relabel-count", "0", "--relabel-max-nodes", "0"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert!(parse_loop_cli_args(&zero_relabel_args).is_ok());
+}
+
+#[test]
+fn test_loop_cli_binary_fails_closed_on_invalid_and_out_of_range_args() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_tabula-shogi");
+    let invalid_cases: &[(&str, &[&str])] = &[
+        // Existing numeric flags: parse errors & out-of-range
+        ("iterations non-numeric", &["--iterations", "abc"]),
+        ("iterations zero", &["--iterations", "0"]),
+        ("games zero", &["--games", "0"]),
+        ("games non-numeric", &["--games", "-5"]),
+        ("eval-pairs zero", &["--eval-pairs", "0"]),
+        ("threads zero", &["--threads", "0"]),
+        ("depth zero", &["--depth", "0"]),
+        ("epochs zero", &["--epochs", "0"]),
+        ("lr non-finite", &["--lr", "NaN"]),
+        ("lr non-positive", &["--lr", "0.0"]),
+        ("batch-size zero", &["--batch-size", "0"]),
+        ("batch-size too large", &["--batch-size", "99999"]),
+        ("min-games non-numeric", &["--min-games", "xyz"]),
+        ("start-iter non-numeric", &["--start-iter", "nope"]),
+        // 10 new knobs: parse errors & out-of-range
+        ("relabel-count non-numeric", &["--relabel-count", "bad"]),
+        ("relabel-depth zero", &["--relabel-depth", "0"]),
+        ("relabel-depth non-numeric", &["--relabel-depth", "bad"]),
+        (
+            "relabel-max-nodes zero with relabel-count > 0",
+            &["--relabel-count", "10", "--relabel-max-nodes", "0"],
+        ),
+        (
+            "relabel-max-nodes non-numeric",
+            &["--relabel-max-nodes", "bad"],
+        ),
+        ("max-dataset-samples zero", &["--max-dataset-samples", "0"]),
+        ("teacher-weight > 1", &["--teacher-weight", "1.1"]),
+        ("teacher-weight < 0", &["--teacher-weight", "-0.1"]),
+        ("teacher-weight NaN", &["--teacher-weight", "NaN"]),
+        ("teacher-weight inf", &["--teacher-weight", "inf"]),
+        ("arena-depth zero", &["--arena-depth", "0"]),
+        (
+            "sprt-elo1 <= sprt-elo0 (equal)",
+            &["--sprt-elo0", "10.0", "--sprt-elo1", "10.0"],
+        ),
+        (
+            "sprt-elo1 < sprt-elo0",
+            &["--sprt-elo0", "20.0", "--sprt-elo1", "5.0"],
+        ),
+        ("sprt-elo0 NaN", &["--sprt-elo0", "NaN"]),
+        ("sprt-elo1 inf", &["--sprt-elo1", "inf"]),
+        (
+            "max-eval-pairs < eval-pairs",
+            &["--eval-pairs", "20", "--max-eval-pairs", "10"],
+        ),
+        ("arena-tt-mb zero", &["--arena-tt-mb", "0"]),
+        // Structural errors
+        ("missing value", &["--arena-tt-mb"]),
+        ("unknown flag", &["--does-not-exist", "1"]),
+    ];
+
+    for (label, extra_args) in invalid_cases {
+        let output = Command::new(bin)
+            .arg("loop")
+            .args(*extra_args)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn binary for case '{label}': {e}"));
+        assert!(
+            !output.status.success(),
+            "case '{label}' ({extra_args:?}) must exit non-zero, stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("Warning:"),
+            "case '{label}' must fail closed without warning fallback, got stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn test_loop_cli_binary_end_to_end_outputs_breakdown_telemetry_and_14_col_csv() {
+    use std::process::Command;
+
+    let ws = TestTempDir::new("hkp_loop_cli_e2e");
+    let data_path = ws.file_path("data.tsv");
+    let deep_data_path = ws.file_path("deep.tsv");
+    let best_path = ws.file_path("best.bin");
+    let cand_path = ws.file_path("cand.bin");
+    let cand_ckpt_path = ws.file_path("cand_ckpt.bin");
+    let state_path = ws.file_path("state.txt");
+    let summary_path = ws.file_path("summary.csv");
+
+    let bin = env!("CARGO_BIN_EXE_tabula-shogi");
+    let output = Command::new(bin)
+        .args([
+            "loop",
+            "-i",
+            "1",
+            "-g",
+            "2",
+            "-p",
+            "1",
+            "-t",
+            "2",
+            "-d",
+            "1",
+            "-e",
+            "1",
+            "-b",
+            "16",
+            "--relabel-count",
+            "8",
+            "--relabel-depth",
+            "2",
+            "--relabel-max-nodes",
+            "30000",
+            "--max-dataset-samples",
+            "64",
+            "--teacher-weight",
+            "0.75",
+            "--arena-depth",
+            "1",
+            "--sprt-elo0",
+            "0.0",
+            "--sprt-elo1",
+            "35.0",
+            "--max-eval-pairs",
+            "1",
+            "--arena-tt-mb",
+            "8",
+            "--data",
+            &data_path,
+            "--deep-data",
+            &deep_data_path,
+            "--best",
+            &best_path,
+            "--candidate",
+            &cand_path,
+            "--candidate-ckpt",
+            &cand_ckpt_path,
+            "--state",
+            &state_path,
+            "--summary",
+            &summary_path,
+        ])
+        .output()
+        .expect("failed to execute tabula-shogi loop");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "CLI loop must succeed, stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("full=")
+            && stdout.contains("salvaged=")
+            && stdout.contains("discarded=")
+            && stdout.contains("min_accept_depth="),
+        "stdout must report Deep Relabeling breakdown, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("HalfKP ClippedReLU Telemetry")
+            && stdout.contains("dormant=")
+            && stdout.contains("upper_saturated="),
+        "stdout must report HalfKP ClippedReLU telemetry, got:\n{stdout}"
+    );
+
+    let csv = fs::read_to_string(&summary_path).expect("summary.csv must exist");
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 2, "summary.csv must have header + 1 row");
+    assert_eq!(
+        lines[0].split(',').count(),
+        14,
+        "summary.csv header must keep exact 14-column compatibility"
+    );
+    assert_eq!(
+        lines[1].split(',').count(),
+        14,
+        "summary.csv data row must keep exact 14-column compatibility"
     );
 }

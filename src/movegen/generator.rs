@@ -109,8 +109,8 @@ impl MoveGenerator {
         Self::generate_drop_moves(pos, us, out);
     }
 
-    /// 静止探索用の疑似合法手（駒取り・成りのみ、駒打ちなし）を再利用バッファ `out` へ生成
-    pub fn generate_tactical_pseudo_legal_moves_into(pos: &Position, out: &mut Vec<Move>) {
+    /// 静止探索用の疑似合法手（駒取りのみ、非捕獲成り・駒打ちなし）を再利用バッファ `out` へ生成
+    pub fn generate_capture_pseudo_legal_moves_into(pos: &Position, out: &mut Vec<Move>) {
         out.clear();
         let us = pos.side_to_move;
 
@@ -184,8 +184,8 @@ impl MoveGenerator {
         }
     }
 
-    /// 盤上駒の移動手の生成 (`TACTICAL_ONLY = true` で駒取り・成りのみ)
-    fn generate_piece_moves<const TACTICAL_ONLY: bool>(
+    /// 盤上駒の移動手の生成 (`CAPTURES_ONLY = true` で駒取りのみ)
+    fn generate_piece_moves<const CAPTURES_ONLY: bool>(
         pos: &Position,
         from: Square,
         pt: PieceType,
@@ -197,7 +197,7 @@ impl MoveGenerator {
         match pt {
             PieceType::Pawn => {
                 if let Some(to) = from.offset(0, fwd_dr) {
-                    Self::add_move_with_promotion::<TACTICAL_ONLY>(from, to, pt, us, moves, pos);
+                    Self::add_move_with_promotion::<CAPTURES_ONLY>(from, to, pt, us, moves, pos);
                 }
             }
             PieceType::Lance => {
@@ -206,14 +206,13 @@ impl MoveGenerator {
                     let to = Square::new(from.file(), cr as u8);
                     if let Some(target_p) = pos.board[to.index()] {
                         if target_p.color != us {
-                            Self::add_move_with_promotion::<TACTICAL_ONLY>(
+                            Self::add_move_with_promotion::<CAPTURES_ONLY>(
                                 from, to, pt, us, moves, pos,
                             );
                         }
                         break;
-                    } else if !TACTICAL_ONLY || to.is_promoted_zone(us) || from.is_promoted_zone(us)
-                    {
-                        Self::add_move_with_promotion::<TACTICAL_ONLY>(
+                    } else if !CAPTURES_ONLY {
+                        Self::add_move_with_promotion::<CAPTURES_ONLY>(
                             from, to, pt, us, moves, pos,
                         );
                     }
@@ -223,7 +222,7 @@ impl MoveGenerator {
             PieceType::Knight => {
                 for df in [-1, 1] {
                     if let Some(to) = from.offset(df, fwd_dr * 2) {
-                        Self::add_move_with_promotion::<TACTICAL_ONLY>(
+                        Self::add_move_with_promotion::<CAPTURES_ONLY>(
                             from, to, pt, us, moves, pos,
                         );
                     }
@@ -231,11 +230,11 @@ impl MoveGenerator {
             }
             PieceType::Silver => {
                 if let Some(to) = from.offset(0, fwd_dr) {
-                    Self::add_move_with_promotion::<TACTICAL_ONLY>(from, to, pt, us, moves, pos);
+                    Self::add_move_with_promotion::<CAPTURES_ONLY>(from, to, pt, us, moves, pos);
                 }
                 for (df, dr) in DIAGONAL_DIRS {
                     if let Some(to) = from.offset(df, dr) {
-                        Self::add_move_with_promotion::<TACTICAL_ONLY>(
+                        Self::add_move_with_promotion::<CAPTURES_ONLY>(
                             from, to, pt, us, moves, pos,
                         );
                     }
@@ -248,14 +247,14 @@ impl MoveGenerator {
             | PieceType::ProSilver => {
                 for (df, dr) in ORTHOGONAL_DIRS {
                     if let Some(to) = from.offset(df, dr) {
-                        Self::add_move_with_promotion::<TACTICAL_ONLY>(
+                        Self::add_move_with_promotion::<CAPTURES_ONLY>(
                             from, to, pt, us, moves, pos,
                         );
                     }
                 }
                 for &df in &[-1, 1] {
                     if let Some(to) = from.offset(df, fwd_dr) {
-                        Self::add_move_with_promotion::<TACTICAL_ONLY>(
+                        Self::add_move_with_promotion::<CAPTURES_ONLY>(
                             from, to, pt, us, moves, pos,
                         );
                     }
@@ -264,33 +263,33 @@ impl MoveGenerator {
             PieceType::King => {
                 for (df, dr) in KING_DIRS {
                     if let Some(to) = from.offset(df, dr) {
-                        Self::add_move_with_promotion::<TACTICAL_ONLY>(
+                        Self::add_move_with_promotion::<CAPTURES_ONLY>(
                             from, to, pt, us, moves, pos,
                         );
                     }
                 }
             }
             PieceType::Bishop => {
-                Self::ray_moves::<TACTICAL_ONLY>(pos, from, &DIAGONAL_DIRS, pt, us, moves);
+                Self::ray_moves::<CAPTURES_ONLY>(pos, from, &DIAGONAL_DIRS, pt, us, moves);
             }
             PieceType::Horse => {
-                Self::ray_moves::<TACTICAL_ONLY>(pos, from, &DIAGONAL_DIRS, pt, us, moves);
+                Self::ray_moves::<CAPTURES_ONLY>(pos, from, &DIAGONAL_DIRS, pt, us, moves);
                 for (df, dr) in ORTHOGONAL_DIRS {
                     if let Some(to) = from.offset(df, dr) {
-                        Self::add_move_with_promotion::<TACTICAL_ONLY>(
+                        Self::add_move_with_promotion::<CAPTURES_ONLY>(
                             from, to, pt, us, moves, pos,
                         );
                     }
                 }
             }
             PieceType::Rook => {
-                Self::ray_moves::<TACTICAL_ONLY>(pos, from, &ORTHOGONAL_DIRS, pt, us, moves);
+                Self::ray_moves::<CAPTURES_ONLY>(pos, from, &ORTHOGONAL_DIRS, pt, us, moves);
             }
             PieceType::Dragon => {
-                Self::ray_moves::<TACTICAL_ONLY>(pos, from, &ORTHOGONAL_DIRS, pt, us, moves);
+                Self::ray_moves::<CAPTURES_ONLY>(pos, from, &ORTHOGONAL_DIRS, pt, us, moves);
                 for (df, dr) in DIAGONAL_DIRS {
                     if let Some(to) = from.offset(df, dr) {
-                        Self::add_move_with_promotion::<TACTICAL_ONLY>(
+                        Self::add_move_with_promotion::<CAPTURES_ONLY>(
                             from, to, pt, us, moves, pos,
                         );
                     }
@@ -300,7 +299,7 @@ impl MoveGenerator {
     }
 
     /// レイスキャン用のヘルパー
-    fn ray_moves<const TACTICAL_ONLY: bool>(
+    fn ray_moves<const CAPTURES_ONLY: bool>(
         pos: &Position,
         from: Square,
         dirs: &[(i8, i8)],
@@ -308,7 +307,6 @@ impl MoveGenerator {
         us: Color,
         moves: &mut Vec<Move>,
     ) {
-        let from_prom = pt.can_promote() && from.is_promoted_zone(us);
         for &(df, dr) in dirs {
             let mut cf = from.file() as i8 + df;
             let mut cr = from.rank() as i8 + dr;
@@ -316,16 +314,13 @@ impl MoveGenerator {
                 let to = Square::new(cf as u8, cr as u8);
                 if let Some(target_p) = pos.board[to.index()] {
                     if target_p.color != us {
-                        Self::add_move_with_promotion::<TACTICAL_ONLY>(
+                        Self::add_move_with_promotion::<CAPTURES_ONLY>(
                             from, to, pt, us, moves, pos,
                         );
                     }
                     break;
-                } else if !TACTICAL_ONLY
-                    || from_prom
-                    || (pt.can_promote() && to.is_promoted_zone(us))
-                {
-                    Self::add_move_with_promotion::<TACTICAL_ONLY>(from, to, pt, us, moves, pos);
+                } else if !CAPTURES_ONLY {
+                    Self::add_move_with_promotion::<CAPTURES_ONLY>(from, to, pt, us, moves, pos);
                 }
                 cf += df;
                 cr += dr;
@@ -335,7 +330,7 @@ impl MoveGenerator {
 
     /// 成り・不成りの判定と手の追加
     #[inline(always)]
-    fn add_move_with_promotion<const TACTICAL_ONLY: bool>(
+    fn add_move_with_promotion<const CAPTURES_ONLY: bool>(
         from: Square,
         to: Square,
         pt: PieceType,
@@ -349,12 +344,12 @@ impl MoveGenerator {
             None => false,
         };
 
-        let can_promote =
-            pt.can_promote() && (from.is_promoted_zone(us) || to.is_promoted_zone(us));
-
-        if TACTICAL_ONLY && !is_capture && !can_promote {
+        if CAPTURES_ONLY && !is_capture {
             return;
         }
+
+        let can_promote =
+            pt.can_promote() && (from.is_promoted_zone(us) || to.is_promoted_zone(us));
 
         // 成りの強制チェック（行き所のない駒）
         let must_promote = match pt {
@@ -368,9 +363,6 @@ impl MoveGenerator {
         };
 
         if must_promote {
-            moves.push(Move::normal(from, to, true));
-        } else if TACTICAL_ONLY && !is_capture {
-            // 駒取りでない戦術手は成りのみ（不成りは非戦術手）
             moves.push(Move::normal(from, to, true));
         } else {
             if can_promote {
@@ -386,7 +378,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tactical_movegen_matches_filtered_legal_moves_exactly() {
+    fn capture_movegen_matches_filtered_legal_moves_exactly() {
         let sfens = [
             "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
             "lnsg3nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b Pp 35",
@@ -400,13 +392,13 @@ mod tests {
             let mut pos = Position::from_sfen(sfen).unwrap();
             let mut expected: Vec<String> = MoveGenerator::generate_legal_moves(&mut pos)
                 .into_iter()
-                .filter(|m| pos.board[m.to().index()].is_some() || m.is_promote())
+                .filter(|m| pos.board[m.to().index()].is_some())
                 .map(|m| m.to_usi())
                 .collect();
             expected.sort();
 
             let mut list = Vec::new();
-            MoveGenerator::generate_tactical_pseudo_legal_moves_into(&pos, &mut list);
+            MoveGenerator::generate_capture_pseudo_legal_moves_into(&pos, &mut list);
             let us = pos.side_to_move;
             let mut actual = Vec::new();
             for mv in list {
@@ -418,10 +410,7 @@ mod tests {
             }
             actual.sort();
 
-            assert_eq!(
-                actual, expected,
-                "Tactical movegen mismatch on SFEN: {sfen}"
-            );
+            assert_eq!(actual, expected, "Capture movegen mismatch on SFEN: {sfen}");
         }
     }
 }

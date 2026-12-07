@@ -1,7 +1,9 @@
 use super::config::SelfPlayConfig;
 use super::csa::CsaSerializer;
 use super::dataset::{DatasetEntry, DatasetHandler};
-use super::game::{DrawReason, GameRecord, GameResult, GameRunner, SimpleRng};
+use super::game::{
+    DEFAULT_SELFPLAY_MAX_NODES, DrawReason, GameRecord, GameResult, GameRunner, SimpleRng,
+};
 use crate::search::SearchEngine;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -94,6 +96,7 @@ impl SelfPlayManager {
                 let mut engine =
                     SearchEngine::new(cfg.tt_size_mb).with_eval_mode(cfg.eval_mode.clone());
                 engine.use_book = cfg.use_book;
+                engine.max_nodes = Some(DEFAULT_SELFPLAY_MAX_NODES);
                 loop {
                     if abort.load(Ordering::Relaxed) {
                         break;

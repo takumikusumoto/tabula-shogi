@@ -1,9 +1,46 @@
 use super::game::{GameRecord, SimpleRng};
-use crate::types::Color;
+use crate::board::Position;
+use crate::types::{Color, Move};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+
+/// Returns `true` when `mv` is a capture or promotion on `pos` (non-quiet tactical move).
+#[inline]
+pub fn is_tactical_move(pos: &Position, mv: Move) -> bool {
+    mv.is_promote() || (!mv.is_drop() && pos.board[mv.to().index()].is_some())
+}
+
+/// Returns `true` when `entry` is a valid, non-check, non-tactical position suitable as a
+/// Deep Relabeling input candidate (score is intentionally unchecked because Deep Relabeling
+/// replaces the score with a Champion search and applies the `|score| <= max_abs_eval_cp` gate).
+pub fn is_relabel_candidate_quiet(entry: &DatasetEntry) -> bool {
+    let Ok(pos) = Position::from_sfen(&entry.sfen) else {
+        return false;
+    };
+    if pos.is_in_check(pos.side_to_move) || pos.is_in_check(pos.side_to_move.opposite()) {
+        return false;
+    }
+    if let Some(mv) = Move::from_usi(&entry.move_usi)
+        && is_tactical_move(&pos, mv)
+    {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` when `entry` passes quiet and score hygiene filters for NNUE/HalfKP training:
+/// - `|score| <= max_abs_eval_cp` (excludes mate scores and decisive blown-out positions)
+/// - `sfen` parses as a valid `Position` with neither king in check
+/// - if `move_usi` parses as a USI move, it is quiet (neither capture nor promotion)
+pub fn is_hygienic_quiet_entry(entry: &DatasetEntry, max_abs_eval_cp: i32) -> bool {
+    let eval_limit = max_abs_eval_cp.max(0);
+    if entry.score.saturating_abs() > eval_limit {
+        return false;
+    }
+    is_relabel_candidate_quiet(entry)
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DatasetEntry {
@@ -150,7 +187,7 @@ impl DatasetHandler {
     /// - main_path: 通常の自己対局データ（loop_dataset.tsv）
     /// - deep_path: 永続化された深読み再評価データ（deep_dataset.tsv）
     /// - total_sample: 抽出する総局面数 (例: 100,000)
-    /// - deep_ratio: 深読みデータの目標比率 (例: 0.5 = 最大5万件を深読みデータから優先抽出)
+    /// - deep_ratio: 深読みデータの目標比率 (例: 0.8 = 最大80%を深読みデータから優先抽出)
     /// - recent_ratio: 通常データ枠における最新局面比率 (例: 0.5)
     pub fn load_sampled_with_deep_pool(
         main_path: &str,
@@ -160,10 +197,37 @@ impl DatasetHandler {
         recent_ratio: f64,
         seed: u64,
     ) -> io::Result<Vec<DatasetEntry>> {
+        Self::load_sampled_with_deep_pool_filtered(
+            main_path,
+            deep_path,
+            total_sample,
+            deep_ratio,
+            recent_ratio,
+            seed,
+            |_| true,
+        )
+    }
+
+    /// 衛生・静止フィルタ (`predicate`) を適用しながら深読みプール優先でサンプリングするデータローダー。
+    /// フィルタはストリーム読込中に適用されるため、メモリ使用量は `total_sample` 件に厳密制限される。
+    pub fn load_sampled_with_deep_pool_filtered<F>(
+        main_path: &str,
+        deep_path: Option<&str>,
+        total_sample: usize,
+        deep_ratio: f64,
+        recent_ratio: f64,
+        seed: u64,
+        predicate: F,
+    ) -> io::Result<Vec<DatasetEntry>>
+    where
+        F: Fn(&DatasetEntry) -> bool,
+    {
         let target_deep = ((total_sample as f64) * deep_ratio.clamp(0.0, 1.0)).round() as usize;
         let deep_entries = match deep_path {
             Some(dp) if target_deep > 0 => match path_exists_fail_closed(dp)? {
-                true => Self::load_sampled_unshuffled(dp, target_deep, 0.5, seed)?,
+                true => {
+                    Self::load_sampled_unshuffled_filtered(dp, target_deep, 0.5, seed, &predicate)?
+                }
                 false => Vec::new(),
             },
             _ => Vec::new(),
@@ -171,7 +235,13 @@ impl DatasetHandler {
 
         let remaining = total_sample.saturating_sub(deep_entries.len());
         let mut main_entries = if remaining > 0 && path_exists_fail_closed(main_path)? {
-            Self::load_sampled_unshuffled(main_path, remaining, recent_ratio, seed.wrapping_add(1))?
+            Self::load_sampled_unshuffled_filtered(
+                main_path,
+                remaining,
+                recent_ratio,
+                seed.wrapping_add(1),
+                &predicate,
+            )?
         } else {
             Vec::new()
         };
@@ -191,6 +261,19 @@ impl DatasetHandler {
         recent_ratio: f64,
         seed: u64,
     ) -> io::Result<Vec<DatasetEntry>> {
+        Self::load_sampled_unshuffled_filtered(path, total_sample, recent_ratio, seed, |_| true)
+    }
+
+    fn load_sampled_unshuffled_filtered<F>(
+        path: &str,
+        total_sample: usize,
+        recent_ratio: f64,
+        seed: u64,
+        predicate: F,
+    ) -> io::Result<Vec<DatasetEntry>>
+    where
+        F: Fn(&DatasetEntry) -> bool,
+    {
         let file = File::open(path)?;
         if total_sample == 0 {
             return Ok(Vec::new());
@@ -209,6 +292,9 @@ impl DatasetHandler {
         for line in reader.lines() {
             let l = line?;
             if let Some(entry) = Self::parse_entry(&l) {
+                if !predicate(&entry) {
+                    continue;
+                }
                 if recent_target == 0 {
                     // 全量を過去履歴リザーバサンプリングとして直接処理
                     history_count += 1;
@@ -244,6 +330,108 @@ impl DatasetHandler {
         let mut result = history_samples;
         result.extend(recent_queue);
         Ok(result)
+    }
+
+    /// 指定データセットファイルの現在バイト長を fail-closed に取得する。
+    /// `symlink_metadata` が `ErrorKind::NotFound` の場合のみ `Ok(0)` を返し、
+    /// 壊れたシンボリックリンク・ディレクトリ・権限エラーは `Err` とする。
+    pub fn file_byte_len_or_zero(path: &str) -> io::Result<u64> {
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                let meta = std::fs::metadata(path)?;
+                if !meta.is_file() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("Dataset path '{path}' is not a regular file"),
+                    ));
+                }
+                Ok(meta.len())
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 指定バイトオフセット以降（例: 直近 1 世代で追記された Champion + Candidate 対局領域全体）から
+    /// `sample_size` 件を決定論的シードで一様リザーバサンプリングして読み込む。
+    ///
+    /// - `start_byte_offset` より前の旧世代レコードは読み込まない（O(1) seek）。
+    /// - メモリ使用量は `sample_size` 件に厳密制限される。
+    /// - ディレクトリ指定や `start_byte_offset > file_len` は fail-closed で `Err` を返す。
+    pub fn load_uniform_sample_from_offset(
+        path: &str,
+        start_byte_offset: u64,
+        sample_size: usize,
+        seed: u64,
+    ) -> io::Result<Vec<DatasetEntry>> {
+        Self::load_uniform_sample_from_offset_filtered(
+            path,
+            start_byte_offset,
+            sample_size,
+            seed,
+            |_| true,
+        )
+    }
+
+    /// 指定バイトオフセット以降から `predicate` を満たすレコードのみを
+    /// `sample_size` 件、決定論的シードで一様リザーバサンプリングする。
+    pub fn load_uniform_sample_from_offset_filtered<F>(
+        path: &str,
+        start_byte_offset: u64,
+        sample_size: usize,
+        seed: u64,
+        predicate: F,
+    ) -> io::Result<Vec<DatasetEntry>>
+    where
+        F: Fn(&DatasetEntry) -> bool,
+    {
+        let mut file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("Dataset path '{path}' is not a regular file"),
+            ));
+        }
+        let file_len = meta.len();
+        if start_byte_offset > file_len {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "Start byte offset {start_byte_offset} exceeds dataset length {file_len} for '{path}'"
+                ),
+            ));
+        }
+        if sample_size == 0 || start_byte_offset == file_len {
+            return Ok(Vec::new());
+        }
+
+        file.seek(SeekFrom::Start(start_byte_offset))?;
+        let reader = BufReader::new(file);
+        let mut reservoir = Vec::with_capacity(sample_size);
+        let mut seen = 0usize;
+        let mut rng = SimpleRng::new(if seed == 0 { 0xdeadbeefcafe } else { seed });
+
+        for line in reader.lines() {
+            let l = line?;
+            if let Some(entry) = Self::parse_entry(&l) {
+                if !predicate(&entry) {
+                    continue;
+                }
+                seen += 1;
+                if reservoir.len() < sample_size {
+                    reservoir.push(entry);
+                } else {
+                    let j = rng.gen_range(seen);
+                    if j < sample_size {
+                        reservoir[j] = entry;
+                    }
+                }
+            }
+        }
+
+        shuffle_slice(&mut reservoir, seed);
+        Ok(reservoir)
     }
 }
 
@@ -495,6 +683,230 @@ mod tests {
         assert!(
             err.is_err(),
             "Unreadable existing deep_path must fail closed instead of silently degrading"
+        );
+    }
+
+    #[test]
+    fn load_uniform_sample_from_offset_samples_both_halves_deterministically_and_excludes_prior_gens()
+     {
+        let tmp = TempDirGuard::new("uniform_offset");
+        let path = tmp.path("loop_dataset.tsv");
+
+        // Prior generation entries (scores 0..500) must never be sampled.
+        let prior_entries: Vec<DatasetEntry> = (0..500).map(sample_entry).collect();
+        DatasetHandler::append_to_file(&path, &prior_entries).unwrap();
+        let gen_start_offset = std::fs::metadata(&path).unwrap().len();
+
+        // Current generation: Champion batch (scores 1000..2000) + Candidate batch (scores 2000..3000).
+        let champ_entries: Vec<DatasetEntry> = (1000..2000).map(sample_entry).collect();
+        let cand_entries: Vec<DatasetEntry> = (2000..3000).map(sample_entry).collect();
+        DatasetHandler::append_to_file(&path, &champ_entries).unwrap();
+        DatasetHandler::append_to_file(&path, &cand_entries).unwrap();
+
+        let sample_a =
+            DatasetHandler::load_uniform_sample_from_offset(&path, gen_start_offset, 400, 0x1234)
+                .unwrap();
+        let sample_b =
+            DatasetHandler::load_uniform_sample_from_offset(&path, gen_start_offset, 400, 0x1234)
+                .unwrap();
+        let sample_c =
+            DatasetHandler::load_uniform_sample_from_offset(&path, gen_start_offset, 400, 0x5678)
+                .unwrap();
+
+        assert_eq!(sample_a.len(), 400);
+        assert_eq!(
+            sample_a, sample_b,
+            "Same seed must produce bit-exact identical sample"
+        );
+        assert_ne!(
+            sample_a, sample_c,
+            "Different seeds must produce distinct samples"
+        );
+
+        let mut prior_count = 0usize;
+        let mut champ_count = 0usize;
+        let mut cand_count = 0usize;
+        for entry in &sample_a {
+            if entry.score < 1000 {
+                prior_count += 1;
+            } else if entry.score < 2000 {
+                champ_count += 1;
+            } else {
+                cand_count += 1;
+            }
+        }
+        assert_eq!(
+            prior_count, 0,
+            "Entries before start_byte_offset must never leak into the generation sample"
+        );
+        // Expected 200 each (stddev ~ 10); [140, 260] is > 6 sigma safe while catching any tail-only bias.
+        assert!(
+            (140..=260).contains(&champ_count) && (140..=260).contains(&cand_count),
+            "Both Champion ({champ_count}) and Candidate ({cand_count}) batches must be uniformly represented"
+        );
+
+        // Requesting more than available returns all entries in the current generation slice.
+        let all_gen =
+            DatasetHandler::load_uniform_sample_from_offset(&path, gen_start_offset, 5000, 99)
+                .unwrap();
+        assert_eq!(all_gen.len(), 2000);
+        assert!(all_gen.iter().all(|e| e.score >= 1000));
+
+        // Edge cases: sample_size == 0, offset == file_len, offset > file_len (fail-closed).
+        assert!(
+            DatasetHandler::load_uniform_sample_from_offset(&path, gen_start_offset, 0, 1)
+                .unwrap()
+                .is_empty()
+        );
+        let eof_offset = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            DatasetHandler::load_uniform_sample_from_offset(&path, eof_offset, 100, 1)
+                .unwrap()
+                .is_empty()
+        );
+        let oob_err =
+            DatasetHandler::load_uniform_sample_from_offset(&path, eof_offset + 1, 100, 1)
+                .expect_err("Offset beyond file length must fail closed");
+        assert_eq!(oob_err.kind(), ErrorKind::InvalidData);
+
+        // Directory path must fail closed even when sample_size == 0.
+        let dir_path = tmp.path("dir_as_dataset");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let dir_err = DatasetHandler::load_uniform_sample_from_offset(&dir_path, 0, 0, 1)
+            .expect_err("Directory path must fail closed");
+        assert_eq!(dir_err.kind(), ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn file_byte_len_or_zero_handles_missing_regular_dir_and_broken_symlink() {
+        let tmp = TempDirGuard::new("byte_len");
+        let missing = tmp.path("absent.tsv");
+        assert_eq!(DatasetHandler::file_byte_len_or_zero(&missing).unwrap(), 0);
+
+        let file = tmp.path("present.tsv");
+        std::fs::write(&file, b"sfen\t10\t1.0\t7g7f\n").unwrap();
+        assert_eq!(DatasetHandler::file_byte_len_or_zero(&file).unwrap(), 17);
+
+        let dir_path = tmp.path("a_dir");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        assert!(DatasetHandler::file_byte_len_or_zero(&dir_path).is_err());
+
+        #[cfg(unix)]
+        {
+            let broken = tmp.path("broken_link.tsv");
+            std::os::unix::fs::symlink(tmp.path("nonexistent_target.tsv"), &broken).unwrap();
+            assert!(
+                DatasetHandler::file_byte_len_or_zero(&broken).is_err(),
+                "Broken symlink must fail closed rather than returning offset 0"
+            );
+        }
+    }
+
+    #[test]
+    fn quiet_hygiene_filter_excludes_captures_promotions_checks_and_extreme_scores() {
+        let startpos = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
+        let quiet_ok = DatasetEntry {
+            sfen: startpos.to_string(),
+            score: 3000,
+            result: 1.0,
+            move_usi: "7g7f".to_string(),
+        };
+        assert!(is_hygienic_quiet_entry(&quiet_ok, 3000));
+
+        // Extreme score (> 3000) -> rejected by training filter, accepted as relabel candidate
+        let extreme = DatasetEntry {
+            score: 3001,
+            ..quiet_ok.clone()
+        };
+        assert!(!is_hygienic_quiet_entry(&extreme, 3000));
+        assert!(is_relabel_candidate_quiet(&extreme));
+
+        // Promotion (black pawn on 3d promoting onto empty 3c) -> rejected
+        let promo = DatasetEntry {
+            sfen: "lnsgkgsnl/1r5b1/pppppp1pp/6P2/9/9/PPPPPP1PP/1B5R1/LNSGKGSNL b p 1".to_string(),
+            score: 200,
+            result: 1.0,
+            move_usi: "3d3c+".to_string(),
+        };
+        assert!(!is_hygienic_quiet_entry(&promo, 3000));
+        assert!(!is_relabel_candidate_quiet(&promo));
+
+        // Capture (3f pawn captures white pawn on 3e) -> rejected
+        let capture = DatasetEntry {
+            sfen: "lnsgkgsnl/1r5b1/pppppp1pp/9/6p2/6P2/PPPPPP1PP/1B5R1/LNSGKGSNL b - 1".to_string(),
+            score: 100,
+            result: 1.0,
+            move_usi: "3f3e".to_string(),
+        };
+        assert!(!is_hygienic_quiet_entry(&capture, 3000));
+        assert!(!is_relabel_candidate_quiet(&capture));
+
+        // Drop onto empty square (17 board pawns + 1 hand pawn = 18 total) -> accepted
+        let drop_ok = DatasetEntry {
+            sfen: "lnsgkgsnl/1r5b1/pppppp1pp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b P 1".to_string(),
+            score: 150,
+            result: 1.0,
+            move_usi: "P*3e".to_string(),
+        };
+        assert!(is_hygienic_quiet_entry(&drop_ok, 3000));
+
+        // In-check position -> rejected (white rook on 5h checks black king on 5i)
+        let in_check = DatasetEntry {
+            sfen: "4k4/9/9/9/9/9/9/4r4/4K4 b - 1".to_string(),
+            score: -500,
+            result: 0.0,
+            move_usi: "5i4i".to_string(),
+        };
+        assert!(!is_hygienic_quiet_entry(&in_check, 3000));
+        assert!(!is_relabel_candidate_quiet(&in_check));
+
+        // Filtered blended loader keeps 80% deep quiet entries and drops non-quiet/extreme entries
+        let tmp = TempDirGuard::new("quiet_blend");
+        let main_path = tmp.path("main.tsv");
+        let deep_path = tmp.path("deep.tsv");
+        let mut deep_rows = Vec::new();
+        for _ in 0..80 {
+            deep_rows.push(DatasetEntry {
+                sfen: startpos.to_string(),
+                score: 100,
+                result: 1.0,
+                move_usi: "7g7f".to_string(),
+            });
+            deep_rows.push(capture.clone());
+        }
+        let mut main_rows = Vec::new();
+        for _ in 0..40 {
+            main_rows.push(DatasetEntry {
+                sfen: startpos.to_string(),
+                score: -200,
+                result: 0.0,
+                move_usi: "2g2f".to_string(),
+            });
+            main_rows.push(extreme.clone());
+        }
+        DatasetHandler::append_to_file(&deep_path, &deep_rows).unwrap();
+        DatasetHandler::append_to_file(&main_path, &main_rows).unwrap();
+
+        let sampled = DatasetHandler::load_sampled_with_deep_pool_filtered(
+            &main_path,
+            Some(&deep_path),
+            100,
+            0.8,
+            0.5,
+            7,
+            |e| is_hygienic_quiet_entry(e, 3000),
+        )
+        .unwrap();
+        assert_eq!(sampled.len(), 100);
+        let deep_cnt = sampled.iter().filter(|e| e.score == 100).count();
+        let main_cnt = sampled.iter().filter(|e| e.score == -200).count();
+        assert_eq!(
+            deep_cnt, 80,
+            "80% of filtered batch must come from deep pool"
+        );
+        assert_eq!(
+            main_cnt, 20,
+            "20% of filtered batch must come from main pool"
         );
     }
 }

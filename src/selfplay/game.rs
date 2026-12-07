@@ -5,6 +5,25 @@ use crate::movegen::MoveGenerator;
 use crate::search::SearchEngine;
 use crate::types::{Color, Move};
 
+/// Default per-move node cap applied to fixed-depth self-play searches as a safety valve
+/// against pathological qsearch / check-extension explosions. Normal `depth=3..4` moves use
+/// ~1k-25k nodes, so `200_000` does not disturb standard self-play while preventing single-game hangs.
+pub const DEFAULT_SELFPLAY_MAX_NODES: u64 = 200_000;
+
+pub(crate) fn with_default_max_nodes<R>(
+    engine: &mut SearchEngine,
+    default_cap: u64,
+    f: impl FnOnce(&mut SearchEngine) -> R,
+) -> R {
+    let prev = engine.max_nodes;
+    if engine.max_nodes.is_none() {
+        engine.max_nodes = Some(default_cap);
+    }
+    let result = f(engine);
+    engine.max_nodes = prev;
+    result
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameEndReason {
     Checkmate,
@@ -95,7 +114,21 @@ impl SimpleRng {
 pub struct GameRunner;
 
 impl GameRunner {
+    /// 自己対局を 1 局実行する。
+    /// `engine.max_nodes` が未設定 (`None`) の場合は安全弁として
+    /// `DEFAULT_SELFPLAY_MAX_NODES` を適用し、終了時に元の設定へ戻す。
     pub fn play_game(
+        game_id: usize,
+        config: &SelfPlayConfig,
+        engine: &mut SearchEngine,
+        rng: &mut SimpleRng,
+    ) -> GameRecord {
+        with_default_max_nodes(engine, DEFAULT_SELFPLAY_MAX_NODES, |eng| {
+            Self::play_game_inner(game_id, config, eng, rng)
+        })
+    }
+
+    fn play_game_inner(
         game_id: usize,
         config: &SelfPlayConfig,
         engine: &mut SearchEngine,
@@ -241,5 +274,87 @@ impl GameRunner {
             result,
             total_plies,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::engine::MATE_SCORE;
+
+    #[test]
+    fn play_game_applies_default_max_nodes_safety_cap_and_handles_tight_cap_safely() {
+        assert_eq!(DEFAULT_SELFPLAY_MAX_NODES, 200_000);
+
+        let mut engine = SearchEngine::new(2).with_use_book(false);
+        assert_eq!(engine.max_nodes, None);
+        let observed_inside =
+            with_default_max_nodes(&mut engine, DEFAULT_SELFPLAY_MAX_NODES, |eng| eng.max_nodes);
+        assert_eq!(observed_inside, Some(DEFAULT_SELFPLAY_MAX_NODES));
+        assert_eq!(
+            engine.max_nodes, None,
+            "with_default_max_nodes must restore caller's None setting"
+        );
+
+        // Exercise both temperature sampling (plies 1..=4) and fixed-depth search (plies 5..=8)
+        // under a tight node cap that forces mid-search aborts at depth 4.
+        engine.max_nodes = Some(50);
+        let cfg = SelfPlayConfig {
+            depth: 4,
+            temperature_plies: 4,
+            max_plies: 8,
+            use_book: false,
+            ..Default::default()
+        };
+        let mut rng = SimpleRng::new(0x1234_5678);
+        let record = GameRunner::play_game(1, &cfg, &mut engine, &mut rng);
+
+        assert_eq!(
+            engine.max_nodes,
+            Some(50),
+            "Explicit caller max_nodes cap must be preserved"
+        );
+        assert_eq!(
+            record.total_plies, 8,
+            "Tight max_nodes cap must still yield legal moves through max_plies, got {:?}",
+            record.result
+        );
+        assert_eq!(
+            record.result,
+            GameResult::Draw(DrawReason::MaxPliesExceeded)
+        );
+        assert!(
+            engine.nodes() >= 50,
+            "Tight max_nodes=50 cap must actually trigger during depth-4 search, got nodes={}",
+            engine.nodes()
+        );
+        for ply in &record.plies {
+            let mut check_pos = Position::from_sfen(&ply.sfen).expect("Recorded SFEN must parse");
+            let legal = MoveGenerator::generate_legal_moves(&mut check_pos);
+            assert!(
+                legal.contains(&ply.mv),
+                "Recorded move {:?} must be legal in '{}'",
+                ply.mv,
+                ply.sfen
+            );
+            assert!(
+                ply.score.abs() < MATE_SCORE,
+                "Aborted search fallback score must remain finite, got {}",
+                ply.score
+            );
+        }
+
+        // Calling play_game with max_nodes = None succeeds and restores None.
+        engine.max_nodes = None;
+        let short_cfg = SelfPlayConfig {
+            depth: 1,
+            temperature_plies: 2,
+            max_plies: 4,
+            use_book: false,
+            ..Default::default()
+        };
+        let rec2 = GameRunner::play_game(2, &short_cfg, &mut engine, &mut rng);
+        assert_eq!(rec2.total_plies, 4);
+        assert_eq!(engine.max_nodes, None);
     }
 }

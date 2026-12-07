@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// データセット・モデル永続化パス設定
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoopStoragePaths {
     pub state_path: String,
     pub data_path: String,

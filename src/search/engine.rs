@@ -1091,7 +1091,7 @@ impl SearchEngine {
     /// 4 回千日手の評価（連続王手の千日手は王手側の反則負け、通常千日手は引き分け 0）
     /// 稀な千日手ノードでのみ呼ばれるため `#[inline(never)]` で `negamax` スタックフレーム肥大を防ぐ。
     #[inline(never)]
-    fn evaluate_repetition(&self, pos: &Position, ply: usize) -> i32 {
+    pub(super) fn evaluate_repetition(&self, pos: &Position, ply: usize) -> i32 {
         if pos.hash_history.len() != pos.history.len() + 1
             || pos.hash_history.last() != Some(&pos.hash)
         {
@@ -2257,5 +2257,51 @@ mod tests {
         assert_eq!(run_at(19, 1), Some(20));
         // 6. depth=20, ply=1: depth 上限到達のため延長せず depth=20 のまま（21 にならない）
         assert_eq!(run_at(20, 1), Some(20));
+    }
+
+    #[test]
+    fn warm_tt_gate2a_ply132_depth4_does_not_explode_in_qsearch() {
+        // Gate 2a (pair=24, game=2, ply=130 -> ply=132) の最小化再現回帰テスト:
+        // 修正前は Warm TT/History 下で qsearch 非捕獲成り連鎖により 7,824,411 nodes / 55.7s へ爆発していた。
+        let moves_str = "6g6f 8b5b 4i4h 2c2d 1i1h 3c3d 7g7f 5a4b 5i6h 3a3b 6h7h 3b2c 2g2f 2a3c 4h3h 8c8d 6f6e 8d8e 5g5f 5b5a 8i7g 7a7b 7g8e 1c1d 7h8i 1d1e 6i7h 6a5b 3i4h 7b8c 8h5e 5b6b 6e6d 8c7d 6d6c 6b6c 8g8f 7d6e P*6d 6c6b 7h6g P*8d 6d6c+ 6b6c P*6f 6e5d 5e4f 8d8e 8f8e 6c7d 7i7h 5d4e 4f6h N*6d 5f5e 6d5f 6h7g 5f4h+ 3h4h S*3i 2h3h 3i4h+ 3h4h P*6e 6f6e 7d6e N*5g P*6f 6g6f 6e6f 7g6f G*5f 6f8d 5f5e 5g4e 5e4e G*2a N*5f 4h4i 2b1c 2a1a G*5h 4i7i 5f6h+ 7i3i 4a3b S*2a 3b2b S*6b 5a4a P*5d 4b3a L*4b 3a4b 5d5c+ 4b3a 5c5b L*8f 8i9h 2b2a 5b4a 3a2b 1a2a 2b2a G*3a 2a1b 7h8g 8f8g+ 9h8g S*2h R*5b 1c2b 3i3h S*7h 8g9f 2h2i 3h5h 6h5h 5b5h+ R*8h G*7g 7h8g 7g8g 8h5h+ 6b7a+ 9c9d S*2a 1b1c 8g8f G*9e 8f9e 9d9e";
+        let moves: Vec<Move> = moves_str
+            .split_whitespace()
+            .map(|s| Move::from_usi(s).unwrap())
+            .collect();
+        let make_pos = |n: usize| {
+            let mut p = Position::startpos();
+            for &mv in &moves[..n] {
+                p.do_move(mv);
+            }
+            p
+        };
+
+        let tc4 = TimeControl {
+            depth: Some(4),
+            ..Default::default()
+        };
+        let mut engine = SearchEngine::new(32).with_use_book(false);
+
+        let mut p130 = make_pos(130);
+        let out130 =
+            engine.search_with_events(&mut p130, &tc4, Arc::new(AtomicBool::new(false)), |_| {});
+        assert_eq!(out130.best_move(), Some(Move::from_usi("8f9e").unwrap()));
+
+        let mut p132 = make_pos(132);
+        let out132 =
+            engine.search_with_events(&mut p132, &tc4, Arc::new(AtomicBool::new(false)), |_| {});
+        assert_eq!(
+            out132,
+            SearchOutcome::Completed {
+                depth: 4,
+                score: -3443,
+                best_move: Some(Move::from_usi("8d9e").unwrap()),
+            }
+        );
+        assert!(
+            engine.nodes() < 200_000,
+            "Warm TT ply=132 depth 4 exploded to {} nodes (expected < 200,000)",
+            engine.nodes()
+        );
     }
 }

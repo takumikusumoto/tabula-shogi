@@ -3,19 +3,21 @@ pub mod evaluator;
 pub mod halfkp;
 pub mod halfkp_trainer;
 pub mod nnue;
+pub mod sha256;
 pub mod trainer;
 
 pub(crate) use atomic_io::ensure_distinct_paths;
 pub use evaluator::{EvalBreakdown, Evaluator};
 pub use halfkp::{
-    HALFKP_HIDDEN_SIZE, HALFKP_INPUT_SIZE, HALFKP_MAGIC, HALFKP_PIECE_SIZE, HalfKPAccumulator,
-    HalfKPEvaluator,
+    HALFKP_EXPECTED_FILE_BYTES, HALFKP_HIDDEN_SIZE, HALFKP_INPUT_SIZE, HALFKP_MAGIC,
+    HALFKP_PIECE_SIZE, HalfKPAccumulator, HalfKPEvaluator,
 };
 pub use halfkp_trainer::{
+    HALFKP_FEATURE_WEIGHT_CLAMP, HALFKP_OUTPUT_BIAS_CLAMP, HALFKP_OUTPUT_WEIGHT_CLAMP,
     HalfKPCheckpointSummary, HalfKPExportReport, HalfKPInitMode, HalfKPInitPolicy,
     HalfKPQuantizationStats, HalfKPTargetPolicy, HalfKPTrainProgress, HalfKPTrainSessionConfig,
-    HalfKPTrainSessionOutcome, HalfKPTrainSource, MAX_BATCH_SIZE, TrainStepLoss,
-    export_halfkp_checkpoint, inspect_halfkp_checkpoint, train_halfkp_session,
+    HalfKPTrainSessionOutcome, HalfKPTrainSource, HiddenActivationTelemetry, MAX_BATCH_SIZE,
+    TrainStepLoss, export_halfkp_checkpoint, inspect_halfkp_checkpoint, train_halfkp_session,
     train_halfkp_session_with_progress,
 };
 pub use nnue::{MAX_EVAL_CP, NNUEEvaluator, RESIDUAL_BOUND_CP};
@@ -23,6 +25,7 @@ pub use trainer::NNUETrainer;
 
 use crate::board::Position;
 use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
 
 /// 評価関数の動作モード（fail-closed モデルロード・種別解決・推論の単一モジュール）
@@ -62,6 +65,13 @@ impl EvalMode {
         HalfKPEvaluator::load_from_file(path).map(|e| EvalMode::HalfKP(Arc::new(e)))
     }
 
+    /// Fail-closed single-pass 64 KiB streaming load of a `TABU_HK2` HalfKP Evaluation Model file,
+    /// returning both the evaluator mode and its full 32-byte SHA-256 digest.
+    pub fn load_halfkp_with_sha256(path: impl AsRef<Path>) -> Result<(Self, [u8; 32]), String> {
+        HalfKPEvaluator::load_from_file_with_sha256(path)
+            .map(|(e, digest)| (EvalMode::HalfKP(Arc::new(e)), digest))
+    }
+
     /// Fail-closed load of a `TABU_NN5` NNUE Evaluation Model file.
     pub fn load_nnue(path: &str) -> Result<Self, String> {
         NNUEEvaluator::load_from_file(path).map(|e| EvalMode::Nnue(Arc::new(e)))
@@ -70,24 +80,38 @@ impl EvalMode {
     /// Loads a HalfKP Evaluation Model if `path` exists (fail-closed if corrupt, unreadable,
     /// or a broken symlink), or returns `Ok(None)` only when the path is truly absent.
     pub fn load_if_exists_halfkp(path: &str) -> Result<Option<Self>, String> {
-        Self::load_if_exists(path, "HalfKP", Self::load_halfkp)
+        Self::load_if_exists(Path::new(path), "HalfKP", |_| Self::load_halfkp(path))
+    }
+
+    /// Loads a HalfKP Evaluation Model with its single-pass SHA-256 digest if `path` exists
+    /// (fail-closed on corrupt files, broken symlinks, or inspection errors), or returns `Ok(None)`
+    /// strictly when `symlink_metadata` reports `ErrorKind::NotFound`.
+    pub fn load_if_exists_halfkp_with_sha256(
+        path: impl AsRef<Path>,
+    ) -> Result<Option<(Self, [u8; 32])>, String> {
+        Self::load_if_exists(path.as_ref(), "HalfKP", |p| {
+            Self::load_halfkp_with_sha256(p)
+        })
     }
 
     /// Loads an NNUE Evaluation Model if `path` exists (fail-closed if corrupt, unreadable,
     /// or a broken symlink), or returns `Ok(None)` only when the path is truly absent.
     pub fn load_if_exists_nnue(path: &str) -> Result<Option<Self>, String> {
-        Self::load_if_exists(path, "NNUE", Self::load_nnue)
+        Self::load_if_exists(Path::new(path), "NNUE", |_| Self::load_nnue(path))
     }
 
-    fn load_if_exists(
-        path: &str,
+    fn load_if_exists<T>(
+        path: &Path,
         kind: &str,
-        loader: fn(&str) -> Result<Self, String>,
-    ) -> Result<Option<Self>, String> {
+        loader: impl FnOnce(&Path) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
         match std::fs::symlink_metadata(path) {
             Ok(_) => loader(path).map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("Failed to inspect {kind} model path '{path}': {e}")),
+            Err(e) => Err(format!(
+                "Failed to inspect {kind} model path '{}': {e}",
+                path.display()
+            )),
         }
     }
 

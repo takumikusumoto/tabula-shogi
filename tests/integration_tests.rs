@@ -1,5 +1,8 @@
+mod common;
+
 #[cfg(test)]
 mod tests {
+    use super::common::TestTempDir;
     use tabula_shogi::types::{Color, Move, PieceType, Square};
     use tabula_shogi::{MoveGenerator, Position};
 
@@ -971,5 +974,447 @@ mod tests {
         proc.stdin.take();
         let status = proc.child.wait().expect("failed to wait for child exit");
         assert!(status.success(), "engine must exit cleanly on quit");
+    }
+
+    fn run_usi_script(
+        bin: &std::path::Path,
+        cwd: &std::path::Path,
+        commands: &[&str],
+    ) -> std::process::Output {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(bin)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to spawn tabula-shogi");
+
+        {
+            let stdin = child.stdin.as_mut().expect("piped stdin");
+            for cmd in commands {
+                writeln!(stdin, "{cmd}").expect("failed to write USI command");
+            }
+            stdin.flush().expect("failed to flush USI stdin");
+        }
+        child.wait_with_output().expect("failed waiting for child")
+    }
+
+    fn file_sha256_hash8(path: &std::path::Path) -> String {
+        use std::io::Read;
+        use tabula_shogi::eval::sha256::{Sha256, short_hex8};
+
+        let mut f = std::fs::File::open(path).expect("open file for sha256");
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf).expect("read file for sha256");
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        short_hex8(&hasher.finalize())
+    }
+
+    fn assert_usi_loaded_halfkp_ordering(stdout_lines: &[&str], expected_loaded_line: &str) {
+        let last_option_idx = stdout_lines
+            .iter()
+            .rposition(|l| l.starts_with("option name "))
+            .expect("usi output must contain option lines");
+        let loaded_idx = stdout_lines
+            .iter()
+            .position(|l| *l == expected_loaded_line)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected '{}' in usi output, got:\n{}",
+                    expected_loaded_line,
+                    stdout_lines.join("\n")
+                )
+            });
+        let usiok_idx = stdout_lines
+            .iter()
+            .position(|l| *l == "usiok")
+            .expect("usi output must contain usiok");
+
+        assert!(
+            last_option_idx < loaded_idx && loaded_idx < usiok_idx,
+            "Loaded HalfKP line must appear right after option lines and before usiok (last_option={last_option_idx}, loaded={loaded_idx}, usiok={usiok_idx}):\n{}",
+            stdout_lines.join("\n")
+        );
+    }
+
+    #[test]
+    fn test_usi_two_stage_model_resolution_and_hash8_logging() {
+        use std::fs;
+        use std::path::Path;
+        use tabula_shogi::eval::HalfKPEvaluator;
+
+        let temp = TestTempDir::new("usi_two_stage");
+        let exe_src = Path::new(env!("CARGO_BIN_EXE_tabula-shogi"));
+
+        let bin_dir = temp.path().join("bin_home");
+        let cwd_with_model = temp.path().join("cwd_with_model");
+        let empty_cwd = temp.path().join("empty_cwd");
+        fs::create_dir_all(bin_dir.join("models")).unwrap();
+        fs::create_dir_all(cwd_with_model.join("models")).unwrap();
+        fs::create_dir_all(&empty_cwd).unwrap();
+
+        let copied_bin = bin_dir.join(
+            exe_src
+                .file_name()
+                .expect("compiled test binary must have filename"),
+        );
+        fs::copy(exe_src, &copied_bin).expect("copy engine binary into temp dir");
+
+        // Model A (placed in CWD) and Model B (placed next to executable) have distinct hashes.
+        let mut eval_a = HalfKPEvaluator::new();
+        eval_a.output_bias = 1111;
+        let model_a_path = cwd_with_model.join("models").join("best_halfkp.bin");
+        eval_a
+            .save_to_file(&model_a_path.to_string_lossy())
+            .unwrap();
+        let hash8_a = file_sha256_hash8(&model_a_path);
+
+        let mut eval_b = HalfKPEvaluator::new();
+        eval_b.output_bias = 2222;
+        let model_b_path = bin_dir.join("models").join("best_halfkp.bin");
+        eval_b
+            .save_to_file(&model_b_path.to_string_lossy())
+            .unwrap();
+        let hash8_b = file_sha256_hash8(&model_b_path);
+        assert_ne!(hash8_a, hash8_b);
+
+        // 1. Stage 2: Launched from empty CWD -> resolves exe_dir/models/best_halfkp.bin
+        let out_stage2 = run_usi_script(&copied_bin, &empty_cwd, &["usi", "quit"]);
+        assert!(out_stage2.status.success());
+        let stderr2 = String::from_utf8_lossy(&out_stage2.stderr);
+        assert!(stderr2.is_empty(), "unexpected stderr: {stderr2}");
+        let stdout2 = String::from_utf8_lossy(&out_stage2.stdout);
+        let lines2: Vec<&str> = stdout2.lines().collect();
+        assert!(lines2.contains(
+            &"option name Eval_Type type combo default HalfKP var HalfKP var HCE var NNUE"
+        ));
+        let expected_stage2_line = format!(
+            "info string Loaded HalfKP: {} ({hash8_b})",
+            model_b_path.display()
+        );
+        assert_usi_loaded_halfkp_ordering(&lines2, &expected_stage2_line);
+
+        // 2. Stage 1 precedence: Launched from cwd_with_model -> loads CWD model A over exe_dir model B
+        let out_stage1 = run_usi_script(&copied_bin, &cwd_with_model, &["usi", "quit"]);
+        assert!(out_stage1.status.success());
+        let stderr1 = String::from_utf8_lossy(&out_stage1.stderr);
+        assert!(stderr1.is_empty(), "unexpected stderr: {stderr1}");
+        let stdout1 = String::from_utf8_lossy(&out_stage1.stdout);
+        let lines1: Vec<&str> = stdout1.lines().collect();
+        let expected_stage1_line =
+            format!("info string Loaded HalfKP: models/best_halfkp.bin ({hash8_a})");
+        assert_usi_loaded_halfkp_ordering(&lines1, &expected_stage1_line);
+
+        // 2b. GUI re-sending default HalfKP_File value from empty CWD still resolves Stage 2 cleanly
+        let out_default_resend = run_usi_script(
+            &copied_bin,
+            &empty_cwd,
+            &[
+                "setoption name HalfKP_File value models/best_halfkp.bin",
+                "quit",
+            ],
+        );
+        assert!(out_default_resend.status.success());
+        assert!(String::from_utf8_lossy(&out_default_resend.stderr).is_empty());
+        assert!(
+            String::from_utf8_lossy(&out_default_resend.stdout)
+                .lines()
+                .any(|l| l == expected_stage2_line),
+            "default HalfKP_File re-send from empty CWD must resolve Stage 2"
+        );
+
+        // 3. setoption name HalfKP_File and setoption name Eval_Type emit the same format immediately
+        let set_file_cmd = format!(
+            "setoption name HalfKP_File value {}",
+            model_a_path.display()
+        );
+        let out_switch = run_usi_script(
+            exe_src,
+            &empty_cwd,
+            &[
+                "usi",
+                &set_file_cmd,
+                "setoption name Eval_Type value HCE",
+                "setoption name Eval_Type value HalfKP",
+                "quit",
+            ],
+        );
+        assert!(out_switch.status.success());
+        let stderr_sw = String::from_utf8_lossy(&out_switch.stderr);
+        assert!(stderr_sw.is_empty(), "unexpected stderr: {stderr_sw}");
+        let stdout_sw = String::from_utf8_lossy(&out_switch.stdout);
+        let lines_sw: Vec<&str> = stdout_sw.lines().collect();
+        let expected_sw_line = format!(
+            "info string Loaded HalfKP: {} ({hash8_a})",
+            model_a_path.display()
+        );
+        // Must not appear before usiok (started in HCE), and must appear twice after usiok (HalfKP_File + Eval_Type)
+        let usiok_idx = lines_sw.iter().position(|l| *l == "usiok").unwrap();
+        assert!(
+            !lines_sw[..usiok_idx]
+                .iter()
+                .any(|l| l.starts_with("info string Loaded HalfKP:")),
+            "no startup model in empty CWD + cargo target bin dir"
+        );
+        let post_matches: Vec<usize> = lines_sw[usiok_idx + 1..]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| (*l == expected_sw_line).then_some(i))
+            .collect();
+        assert_eq!(
+            post_matches.len(),
+            2,
+            "both setoption HalfKP_File and Eval_Type=HalfKP must emit '{expected_sw_line}', got:\n{stdout_sw}"
+        );
+
+        // 4. current_exe() failure (None) in an empty CWD must not panic and must start in HCE
+        let handler_no_exe = tabula_shogi::UsiHandler::new_with_paths(Some(&empty_cwd), None);
+        assert!(
+            matches!(
+                handler_no_exe.eval_mode(),
+                tabula_shogi::eval::EvalMode::Hce
+            ),
+            "current_exe() failure with no CWD model must fall back cleanly to HCE"
+        );
+    }
+
+    #[test]
+    fn test_usi_and_cli_fail_closed_on_corrupt_truncated_legacy_and_size_mismatch_models() {
+        use std::fs;
+        use std::io::Write;
+        use std::path::Path;
+        use std::process::Command;
+        use tabula_shogi::eval::HalfKPEvaluator;
+
+        let temp = TestTempDir::new("usi_cli_fail_closed");
+        let exe_src = Path::new(env!("CARGO_BIN_EXE_tabula-shogi"));
+
+        let bin_dir = temp.path().join("bin_home");
+        let empty_cwd = temp.path().join("empty_cwd");
+        let fixtures_dir = temp.path().join("fixtures");
+        fs::create_dir_all(bin_dir.join("models")).unwrap();
+        fs::create_dir_all(&empty_cwd).unwrap();
+        fs::create_dir_all(&fixtures_dir).unwrap();
+
+        let copied_bin = bin_dir.join(
+            exe_src
+                .file_name()
+                .expect("compiled test binary must have filename"),
+        );
+        fs::copy(exe_src, &copied_bin).unwrap();
+
+        // Save a valid model as both Stage 2 backup and baseline for creating broken fixtures.
+        let mut valid_eval = HalfKPEvaluator::new();
+        valid_eval.output_bias = 500;
+        let valid_stage2 = bin_dir.join("models").join("best_halfkp.bin");
+        valid_eval
+            .save_to_file(&valid_stage2.to_string_lossy())
+            .unwrap();
+
+        let corrupt_path = fixtures_dir.join("corrupt.bin");
+        fs::write(&corrupt_path, b"CORRUPT_NOT_HALFKP_DATA").unwrap();
+
+        let truncated_path = fixtures_dir.join("truncated.bin");
+        fs::copy(&valid_stage2, &truncated_path).unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&truncated_path)
+            .unwrap()
+            .set_len(1024)
+            .unwrap();
+
+        let legacy_path = fixtures_dir.join("legacy.bin");
+        fs::write(&legacy_path, b"TABU_HKP_LEGACY_WEIGHTS").unwrap();
+
+        let size_mismatch_path = fixtures_dir.join("size_mismatch.bin");
+        fs::copy(&valid_stage2, &size_mismatch_path).unwrap();
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&size_mismatch_path)
+                .unwrap();
+            f.write_all(&[0x42]).unwrap();
+        }
+
+        let bad_cases: &[(&str, &Path)] = &[
+            ("corrupt", &corrupt_path),
+            ("truncated", &truncated_path),
+            ("legacy", &legacy_path),
+            ("size_mismatch", &size_mismatch_path),
+        ];
+
+        // 1. Startup auto-discovery (Stage 1 CWD corrupt/truncated/legacy/size_mismatch):
+        //    Must emit stderr error and stay in HCE (never random HalfKP, never fall through to Stage 2).
+        for &(label, fixture) in bad_cases {
+            let cwd = temp.path().join(format!("cwd_bad_{label}"));
+            fs::create_dir_all(cwd.join("models")).unwrap();
+            fs::copy(fixture, cwd.join("models").join("best_halfkp.bin")).unwrap();
+
+            let out = run_usi_script(&copied_bin, &cwd, &["usi", "eval", "quit"]);
+            assert!(
+                out.status.success(),
+                "startup auto-discovery fail-closed must continue cleanly in HCE for {label}"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stderr.contains("Error loading default HalfKP file")
+                    && stderr.contains("fail-closed"),
+                "expected fail-closed stderr for startup {label}, got: {stderr}"
+            );
+            assert!(
+                stdout.contains(
+                    "option name Eval_Type type combo default HCE var HalfKP var HCE var NNUE"
+                ),
+                "startup {label} must keep Eval_Type default HCE, got:\n{stdout}"
+            );
+            assert!(
+                !stdout.contains("info string Loaded HalfKP:"),
+                "startup {label} must not emit Loaded HalfKP, got:\n{stdout}"
+            );
+            assert!(
+                stdout.contains("--- HCE Evaluation Breakdown ---"),
+                "startup {label} must actively evaluate in HCE mode, got:\n{stdout}"
+            );
+        }
+
+        // 2. Startup auto-discovery (Stage 2 exe_dir corrupt when CWD has no model), plus
+        //    follow-up setoption HalfKP_File=models/best_halfkp.bin -> Eval_Type=HalfKP must keep
+        //    reporting the Stage 2 corruption error and stay in HCE.
+        fs::copy(&corrupt_path, &valid_stage2).unwrap();
+        let out_stage2_bad = run_usi_script(
+            &copied_bin,
+            &empty_cwd,
+            &[
+                "usi",
+                "setoption name HalfKP_File value models/best_halfkp.bin",
+                "setoption name Eval_Type value HalfKP",
+                "eval",
+                "quit",
+            ],
+        );
+        assert!(out_stage2_bad.status.success());
+        let stderr_s2 = String::from_utf8_lossy(&out_stage2_bad.stderr);
+        let stdout_s2 = String::from_utf8_lossy(&out_stage2_bad.stdout);
+        assert!(
+            stderr_s2.contains("Error loading default HalfKP file")
+                && stderr_s2.contains("fail-closed"),
+            "Stage 2 corrupt model must report fail-closed stderr, got: {stderr_s2}"
+        );
+        let stage2_path_str = valid_stage2.display().to_string();
+        assert!(
+            stderr_s2.matches(&stage2_path_str).count() >= 3,
+            "startup, HalfKP_File default, and follow-up Eval_Type=HalfKP must all report Stage 2 path '{stage2_path_str}', got: {stderr_s2}"
+        );
+        assert!(stdout_s2.contains("--- HCE Evaluation Breakdown ---"));
+
+        // 3. Explicit USI setoption name HalfKP_File & Eval_Type must emit stderr error and keep current mode.
+        for &(label, fixture) in bad_cases {
+            let cmd = format!("setoption name HalfKP_File value {}", fixture.display());
+            let out = run_usi_script(
+                exe_src,
+                &empty_cwd,
+                &[
+                    "setoption name Eval_Type value HCE",
+                    &cmd,
+                    "setoption name Eval_Type value HalfKP",
+                    "eval",
+                    "quit",
+                ],
+            );
+            assert!(out.status.success());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stderr.contains("Error loading HalfKP file"),
+                "setoption {label} must emit stderr error, got: {stderr}"
+            );
+            assert!(
+                stdout.contains("--- HCE Evaluation Breakdown ---"),
+                "setoption {label} must preserve prior HCE mode, got:\n{stdout}"
+            );
+            assert!(
+                !stdout.contains("info string Loaded HalfKP:"),
+                "setoption {label} must not claim Loaded HalfKP, got:\n{stdout}"
+            );
+        }
+
+        // 3b. Explicit setoption failure while already in valid HalfKP mode must keep prior HalfKP mode.
+        let valid_standalone = fixtures_dir.join("valid_standalone.bin");
+        valid_eval
+            .save_to_file(&valid_standalone.to_string_lossy())
+            .unwrap();
+        let out_keep_halfkp = run_usi_script(
+            exe_src,
+            &empty_cwd,
+            &[
+                &format!(
+                    "setoption name HalfKP_File value {}",
+                    valid_standalone.display()
+                ),
+                &format!(
+                    "setoption name HalfKP_File value {}",
+                    corrupt_path.display()
+                ),
+                "eval",
+                "quit",
+            ],
+        );
+        assert!(out_keep_halfkp.status.success());
+        assert!(
+            String::from_utf8_lossy(&out_keep_halfkp.stderr).contains("Error loading HalfKP file")
+        );
+        let keep_stdout = String::from_utf8_lossy(&out_keep_halfkp.stdout);
+        assert!(
+            keep_stdout.contains("--- HalfKP Evaluation ---"),
+            "failed setoption HalfKP_File must preserve active HalfKP mode, got:\n{keep_stdout}"
+        );
+
+        // 4. CLI `bench --eval <bad>` must exit non-zero for all invalid models and empty/missing values.
+        for &(label, fixture) in bad_cases {
+            let out = Command::new(exe_src)
+                .current_dir(&empty_cwd)
+                .args(["bench", "--depth", "1", "--eval"])
+                .arg(fixture)
+                .output()
+                .expect("spawn bench --eval");
+            assert!(
+                !out.status.success(),
+                "CLI bench --eval must exit non-zero for {label}"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                !stderr.trim().is_empty(),
+                "CLI bench --eval must print error to stderr for {label}"
+            );
+        }
+
+        for cli_args in [
+            vec!["bench", "--depth", "1", "--eval"],
+            vec!["bench", "--depth", "1", "--eval", ""],
+            vec!["bench", "--depth", "1", "--eval="],
+            vec!["bench", "--eval", "--depth", "1"],
+            vec!["bench", "--depth", "1", "--eval", "HCE", "--eval="],
+        ] {
+            let out = Command::new(exe_src)
+                .current_dir(&empty_cwd)
+                .args(&cli_args)
+                .output()
+                .expect("spawn bench invalid --eval");
+            assert!(
+                !out.status.success(),
+                "CLI {:?} must fail closed with non-zero exit",
+                cli_args
+            );
+        }
     }
 }

@@ -6,11 +6,16 @@ use crate::board::Position;
 use crate::eval::EvalMode;
 use crate::movegen::MoveGenerator;
 use crate::search::SearchEngine;
-use crate::selfplay::game::SimpleRng;
+use crate::selfplay::game::{SimpleRng, with_default_max_nodes};
 use crate::types::Color;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+
+/// Default per-move node cap applied to fixed-depth Arena searches as a safety valve
+/// against pathological qsearch / check-extension explosions on immature evaluators.
+/// Normal `depth=3..4` searches use ~1k-25k nodes, so `200_000` is transparent to typical moves.
+pub const DEFAULT_ARENA_MAX_NODES: u64 = 200_000;
 
 pub struct MatchConfig {
     pub name_a: String,
@@ -228,8 +233,10 @@ impl MatchRunner {
                 s.spawn(move || {
                     let mut engine_a = SearchEngine::new(config.tt_size_mb)
                         .with_eval_mode(config.eval_a.clone());
+                    engine_a.max_nodes = Some(DEFAULT_ARENA_MAX_NODES);
                     let mut engine_b = SearchEngine::new(config.tt_size_mb)
                         .with_eval_mode(config.eval_b.clone());
+                    engine_b.max_nodes = Some(DEFAULT_ARENA_MAX_NODES);
 
                     loop {
                         if early_stop_flag.load(Ordering::Relaxed) {
@@ -398,7 +405,24 @@ impl MatchRunner {
 
     /// 1局の対戦シミュレーション
     /// 戻り値: Some(勝者色), None: 引き分け
+    ///
+    /// 呼び出し側で `max_nodes` が未設定 (`None`) の場合は安全弁として
+    /// `DEFAULT_ARENA_MAX_NODES` を適用し、終了時に元の設定へ戻す。
     pub fn play_game(
+        engine_black: &mut SearchEngine,
+        engine_white: &mut SearchEngine,
+        pos: &mut Position,
+        depth: u8,
+        max_plies: usize,
+    ) -> Option<Color> {
+        with_default_max_nodes(engine_black, DEFAULT_ARENA_MAX_NODES, |eng_b| {
+            with_default_max_nodes(engine_white, DEFAULT_ARENA_MAX_NODES, |eng_w| {
+                Self::play_game_loop(eng_b, eng_w, pos, depth, max_plies)
+            })
+        })
+    }
+
+    fn play_game_loop(
         engine_black: &mut SearchEngine,
         engine_white: &mut SearchEngine,
         pos: &mut Position,
@@ -516,5 +540,66 @@ mod tests {
         let sprt = result.sprt.expect("SPRT tracker should be present");
         assert_eq!(sprt.total_games(), 4);
         assert_eq!(sprt.status, SprtStatus::Continue);
+    }
+
+    #[test]
+    fn play_game_applies_default_max_nodes_safety_cap_and_handles_tight_cap_safely() {
+        assert_eq!(DEFAULT_ARENA_MAX_NODES, 200_000);
+
+        let mut eng_b = SearchEngine::new(2).with_use_book(false);
+        let mut eng_w = SearchEngine::new(2).with_use_book(false);
+
+        // Tight per-move cap forces mid-iteration aborts at depth 4; both sides must still
+        // return legal moves and valid fallback scores without resigning or hanging.
+        eng_b.max_nodes = Some(50);
+        eng_w.max_nodes = Some(50);
+        let mut pos = Position::startpos();
+        let outcome = MatchRunner::play_game(&mut eng_b, &mut eng_w, &mut pos, 4, 8);
+        assert_eq!(
+            outcome, None,
+            "8-ply startpos game under tight max_nodes cap should hit max_plies draw safely"
+        );
+        assert_eq!(pos.ply, 9, "Position should advance all 8 plies from ply 1");
+        assert!(
+            eng_b.nodes() >= 50 && eng_w.nodes() >= 50,
+            "Tight max_nodes=50 cap must actually trigger on both engines (b={}, w={})",
+            eng_b.nodes(),
+            eng_w.nodes()
+        );
+        let mut replay = Position::startpos();
+        for rec in &pos.history {
+            let legal = MoveGenerator::generate_legal_moves(&mut replay);
+            assert!(
+                legal.contains(&rec.mv),
+                "Arena move {:?} played under tight max_nodes cap must be legal",
+                rec.mv
+            );
+            replay.do_move(rec.mv);
+        }
+        let (capped_mv, capped_score) = eng_b.search_fixed_depth(&mut pos, 4);
+        assert!(
+            capped_mv.is_some(),
+            "Capped search must still return a legal move"
+        );
+        assert!(
+            MoveGenerator::generate_legal_moves(&mut pos).contains(&capped_mv.unwrap()),
+            "Returned move under tight cap must be legal"
+        );
+        assert!(
+            capped_score.abs() < crate::search::engine::MATE_SCORE,
+            "Capped search fallback score must remain finite, got {capped_score}"
+        );
+        assert_eq!(eng_b.max_nodes, Some(50));
+        assert_eq!(eng_w.max_nodes, Some(50));
+
+        // Calling play_game with max_nodes = None succeeds and restores None on both engines.
+        eng_b.max_nodes = None;
+        eng_w.max_nodes = None;
+        let mut pos2 = Position::startpos();
+        let outcome2 = MatchRunner::play_game(&mut eng_b, &mut eng_w, &mut pos2, 1, 4);
+        assert_eq!(outcome2, None);
+        assert_eq!(pos2.ply, 5);
+        assert_eq!(eng_b.max_nodes, None);
+        assert_eq!(eng_w.max_nodes, None);
     }
 }

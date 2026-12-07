@@ -19,11 +19,52 @@ fn test_halfkp_initialization_and_dimensions() {
 
     for b in &eval.feature_biases {
         assert_eq!(
-            *b,
-            (32 * HALFKP_FEATURE_SCALE) as i16,
-            "Initial hidden biases must encode float 32.0 in Q6"
+            *b, 0,
+            "Initial hidden biases must be 0.0 (Q6 0) so ClippedReLU activates non-linearly around 0"
         );
     }
+
+    // Verify startpos pre-activations straddle 0.0 (both positive and negative neurons present)
+    // so the 128 hidden units do not collapse into a rank-1 linear model.
+    let pos = Position::startpos();
+    let acc = eval.compute_accumulator_full(&pos, tabula_shogi::types::Color::Black);
+    let pos_count = acc.iter().filter(|&&a| a > 0).count();
+    let neg_count = acc.iter().filter(|&&a| a < 0).count();
+    assert!(
+        pos_count >= 32 && neg_count >= 32,
+        "Initial startpos accumulators should straddle 0 (~50/50 split), got pos={pos_count}, neg={neg_count}"
+    );
+
+    // Verify initial output weights are exact zero-sum on both halves, continuously spread in
+    // [0.5, 4.0] Q9, and cover all 4 (mover_sign, opp_sign) quadrants to break neuron symmetry.
+    let mover_sum: i64 = eval.output_weights[..HALFKP_HIDDEN_SIZE]
+        .iter()
+        .map(|&w| w as i64)
+        .sum();
+    let opp_sum: i64 = eval.output_weights[HALFKP_HIDDEN_SIZE..]
+        .iter()
+        .map(|&w| w as i64)
+        .sum();
+    assert_eq!(mover_sum, 0, "Mover initial output weights must sum to 0");
+    assert_eq!(opp_sum, 0, "Opponent initial output weights must sum to 0");
+    let min_q9 = (HALFKP_OUTPUT_SCALE / 2) as i16;
+    let max_q9 = (HALFKP_OUTPUT_SCALE * 4) as i16;
+    for &w in &eval.output_weights {
+        assert!(
+            w.abs() >= min_q9 && w.abs() <= max_q9,
+            "Initial output weight {w} must lie in [{min_q9}, {max_q9}] in magnitude"
+        );
+    }
+    let mut quadrants = [0usize; 4];
+    for i in 0..HALFKP_HIDDEN_SIZE {
+        let q = (usize::from(eval.output_weights[i] < 0) << 1)
+            | usize::from(eval.output_weights[HALFKP_HIDDEN_SIZE + i] < 0);
+        quadrants[q] += 1;
+    }
+    assert!(
+        quadrants.iter().all(|&c| c >= 16),
+        "Mover/opponent initial output signs must independently span all 4 quadrants, got {quadrants:?}"
+    );
 }
 
 #[test]
@@ -336,4 +377,118 @@ fn test_halfkp_save_auto_creates_parent_directories() {
     let loaded = HalfKPEvaluator::load_from_file(&deep_path)
         .expect("Must be able to load model from created path");
     assert_eq!(eval.output_bias, loaded.output_bias);
+}
+
+#[test]
+fn test_halfkp_single_pass_load_with_sha256_and_strict_validation() {
+    use std::io::Write;
+    use tabula_shogi::eval::halfkp::HALFKP_EXPECTED_FILE_BYTES;
+    use tabula_shogi::eval::sha256::{Sha256, format_hex, short_hex8};
+
+    assert_eq!(HALFKP_EXPECTED_FILE_BYTES, 52_255_508);
+
+    let mut eval = HalfKPEvaluator::new();
+    eval.output_bias = -1234;
+    eval.output_weights[0] = 55;
+    eval.feature_weights[42][7] = -88;
+
+    let temp = TestTempDir::new("halfkp_sha256");
+    let valid_path = temp.file_path("best_halfkp.bin");
+    eval.save_to_file(&valid_path)
+        .expect("Failed to save valid HalfKP model");
+
+    let file_len = std::fs::metadata(&valid_path).unwrap().len();
+    assert_eq!(file_len, HALFKP_EXPECTED_FILE_BYTES);
+
+    // Compute independent reference SHA-256 directly from disk in 64 KiB chunks.
+    let expected_digest = {
+        use std::io::Read;
+        let mut f = std::fs::File::open(&valid_path).unwrap();
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = f.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        hasher.finalize()
+    };
+
+    let (loaded, digest) = HalfKPEvaluator::load_from_file_with_sha256(&valid_path)
+        .expect("1-pass load_from_file_with_sha256 must succeed on valid TABU_HK2 model");
+    assert_eq!(digest, expected_digest);
+    assert_eq!(format_hex(&digest), format_hex(&expected_digest));
+    assert_eq!(short_hex8(&digest).len(), 8);
+    assert_eq!(loaded.output_bias, -1234);
+    assert_eq!(loaded.output_weights[0], 55);
+    assert_eq!(loaded.feature_weights[42][7], -88);
+
+    // 1. Truncated by 1 byte (52,255,507 B) must fail closed.
+    let truncated_path = temp.file_path("truncated.bin");
+    std::fs::copy(&valid_path, &truncated_path).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&truncated_path)
+        .unwrap()
+        .set_len(HALFKP_EXPECTED_FILE_BYTES - 1)
+        .unwrap();
+    let trunc_err = HalfKPEvaluator::load_from_file_with_sha256(&truncated_path)
+        .expect_err("1-byte truncated file must be rejected");
+    assert!(trunc_err.contains("size mismatch"), "got: {trunc_err}");
+
+    // 2. Oversized by 1 byte (52,255,509 B) must fail closed.
+    let oversized_path = temp.file_path("oversized.bin");
+    std::fs::copy(&valid_path, &oversized_path).unwrap();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&oversized_path)
+            .unwrap();
+        f.write_all(&[0u8]).unwrap();
+    }
+    let over_err = HalfKPEvaluator::load_from_file_with_sha256(&oversized_path)
+        .expect_err("1-byte oversized file must be rejected");
+    assert!(over_err.contains("size mismatch"), "got: {over_err}");
+
+    // 3. Exact byte length with wrong dimensions must fail closed.
+    let bad_dims_path = temp.file_path("bad_dims.bin");
+    std::fs::copy(&valid_path, &bad_dims_path).unwrap();
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&bad_dims_path)
+            .unwrap();
+        f.seek(SeekFrom::Start(8)).unwrap();
+        f.write_all(&123u32.to_le_bytes()).unwrap();
+    }
+    let dims_err = HalfKPEvaluator::load_from_file_with_sha256(&bad_dims_path)
+        .expect_err("dimension mismatch must be rejected");
+    assert!(dims_err.contains("size mismatch"), "got: {dims_err}");
+
+    // 4. Exact byte length with invalid magic must fail closed.
+    let bad_magic_path = temp.file_path("bad_magic.bin");
+    std::fs::copy(&valid_path, &bad_magic_path).unwrap();
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&bad_magic_path)
+            .unwrap();
+        f.seek(SeekFrom::Start(0)).unwrap();
+        f.write_all(b"TABU_BAD").unwrap();
+    }
+    let magic_err = HalfKPEvaluator::load_from_file_with_sha256(&bad_magic_path)
+        .expect_err("invalid magic header must be rejected");
+    assert!(
+        magic_err.contains("Invalid HalfKP magic"),
+        "got: {magic_err}"
+    );
+
+    // 5. Directory path must fail closed.
+    let dir_err = HalfKPEvaluator::load_from_file_with_sha256(temp.path())
+        .expect_err("directory path must be rejected");
+    assert!(!dir_err.is_empty());
 }
