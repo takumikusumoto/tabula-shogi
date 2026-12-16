@@ -1,6 +1,7 @@
 mod atomic_io;
 pub mod evaluator;
 pub mod halfkp;
+pub mod halfkp_simd;
 pub mod halfkp_trainer;
 pub mod nnue;
 pub mod sha256;
@@ -9,8 +10,9 @@ pub mod trainer;
 pub(crate) use atomic_io::ensure_distinct_paths;
 pub use evaluator::{EvalBreakdown, Evaluator};
 pub use halfkp::{
-    HALFKP_EXPECTED_FILE_BYTES, HALFKP_HIDDEN_SIZE, HALFKP_INPUT_SIZE, HALFKP_MAGIC,
-    HALFKP_PIECE_SIZE, HalfKPAccumulator, HalfKPEvaluator,
+    HALFKP_ACC_STACK_LEN, HALFKP_EXPECTED_FILE_BYTES, HALFKP_HIDDEN_SIZE, HALFKP_INPUT_SIZE,
+    HALFKP_MAGIC, HALFKP_PIECE_SIZE, HalfKPAccumulator, HalfKPAccumulatorStack, HalfKPDirtyMove,
+    HalfKPEvaluator, HalfKPFeatureRow,
 };
 pub use halfkp_trainer::{
     HALFKP_FEATURE_WEIGHT_CLAMP, HALFKP_OUTPUT_BIAS_CLAMP, HALFKP_OUTPUT_WEIGHT_CLAMP,

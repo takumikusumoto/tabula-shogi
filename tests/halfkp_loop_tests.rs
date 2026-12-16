@@ -929,3 +929,160 @@ fn test_loop_cli_binary_end_to_end_outputs_breakdown_telemetry_and_14_col_csv() 
         "summary.csv data row must keep exact 14-column compatibility"
     );
 }
+
+#[test]
+fn test_loop_cli_selfplay_nodes_parsing_validation_and_14_col_csv() {
+    use std::process::Command;
+    use tabula_shogi::arena::{LoopCliAction, loop_help_text, parse_loop_cli_args};
+
+    let help = loop_help_text();
+    assert!(
+        help.contains("--selfplay-nodes"),
+        "loop help must document --selfplay-nodes"
+    );
+    assert!(
+        help.contains("temperature") && help.contains("--depth"),
+        "loop help must document that opening temperature-sampling plies stay on --depth"
+    );
+
+    let LoopCliAction::Run(default_cfg) =
+        parse_loop_cli_args(&[]).expect("default loop args must parse")
+    else {
+        panic!("expected Run action");
+    };
+    assert_eq!(default_cfg.arena.selfplay_nodes, None);
+
+    let to_args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let LoopCliAction::Run(space_cfg) =
+        parse_loop_cli_args(&to_args(&["--selfplay-nodes", "5000"]))
+            .expect("space-separated --selfplay-nodes must parse")
+    else {
+        panic!("expected Run action");
+    };
+    assert_eq!(space_cfg.arena.selfplay_nodes, Some(5_000));
+
+    let LoopCliAction::Run(inline_cfg) = parse_loop_cli_args(&to_args(&["--selfplay-nodes=7500"]))
+        .expect("inline --selfplay-nodes=N must parse")
+    else {
+        panic!("expected Run action");
+    };
+    assert_eq!(inline_cfg.arena.selfplay_nodes, Some(7_500));
+
+    let bin = env!("CARGO_BIN_EXE_tabula-shogi");
+    for (label, extra_args) in [
+        ("selfplay-nodes zero", &["--selfplay-nodes", "0"][..]),
+        ("selfplay-nodes inline zero", &["--selfplay-nodes=0"][..]),
+        ("selfplay-nodes negative", &["--selfplay-nodes", "-1"][..]),
+        (
+            "selfplay-nodes non-numeric",
+            &["--selfplay-nodes", "abc"][..],
+        ),
+        ("selfplay-nodes empty space", &["--selfplay-nodes", ""][..]),
+        ("selfplay-nodes empty inline", &["--selfplay-nodes="][..]),
+        ("selfplay-nodes missing value", &["--selfplay-nodes"][..]),
+    ] {
+        let output = Command::new(bin)
+            .arg("loop")
+            .args(extra_args)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn binary for case '{label}': {e}"));
+        assert!(
+            !output.status.success(),
+            "case '{label}' ({extra_args:?}) must fail closed with non-zero exit"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("Warning:"),
+            "case '{label}' must not use warning fallback, got stderr: {stderr}"
+        );
+    }
+
+    // End-to-end loop run with --selfplay-nodes preserves exact 14-column loop_summary.csv schema.
+    let ws = TestTempDir::new("hkp_loop_selfplay_nodes_e2e");
+    let data_path = ws.file_path("data.tsv");
+    let deep_data_path = ws.file_path("deep.tsv");
+    let best_path = ws.file_path("best.bin");
+    let cand_path = ws.file_path("cand.bin");
+    let cand_ckpt_path = ws.file_path("cand_ckpt.bin");
+    let state_path = ws.file_path("state.txt");
+    let summary_path = ws.file_path("summary.csv");
+
+    let output = Command::new(bin)
+        .args([
+            "loop",
+            "-i",
+            "1",
+            "-g",
+            "2",
+            "-p",
+            "1",
+            "-t",
+            "2",
+            "-d",
+            "1",
+            "--selfplay-nodes",
+            "300",
+            "-e",
+            "1",
+            "-b",
+            "16",
+            "--relabel-count",
+            "4",
+            "--relabel-depth",
+            "2",
+            "--relabel-max-nodes",
+            "10000",
+            "--max-dataset-samples",
+            "64",
+            "--arena-depth",
+            "1",
+            "--max-eval-pairs",
+            "1",
+            "--arena-tt-mb",
+            "8",
+            "--data",
+            &data_path,
+            "--deep-data",
+            &deep_data_path,
+            "--best",
+            &best_path,
+            "--candidate",
+            &cand_path,
+            "--candidate-ckpt",
+            &cand_ckpt_path,
+            "--state",
+            &state_path,
+            "--summary",
+            &summary_path,
+        ])
+        .output()
+        .expect("failed to execute tabula-shogi loop --selfplay-nodes");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "loop --selfplay-nodes must succeed, stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("SelfPlayNodes: 300"),
+        "loop banner must report SelfPlayNodes: 300, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("FixedNodes(300"),
+        "selfplay batch must run in FixedNodes(300) mode, got:\n{stdout}"
+    );
+
+    let csv = fs::read_to_string(&summary_path).expect("summary.csv must exist");
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 2, "summary.csv must have header + 1 row");
+    assert_eq!(
+        lines[0],
+        "generation,timestamp,champion_mode,duration_secs,dataset_size,relabel_count,init_mse,final_mse,reduction_pct,match_games,win_rate,elo_diff,sprt_status,promoted",
+        "summary.csv header must keep exact 14-column schema"
+    );
+    assert_eq!(
+        lines[1].split(',').count(),
+        14,
+        "summary.csv data row must keep exact 14-column schema"
+    );
+}

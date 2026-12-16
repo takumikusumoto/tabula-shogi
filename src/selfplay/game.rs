@@ -205,7 +205,11 @@ impl GameRunner {
                 }
             } else {
                 // 探索による最善手 (SearchOutcome による型分離)
-                let outcome = engine.search_fixed_depth_outcome(&mut pos, config.depth);
+                // 固定ノードモード有効時は指定ノード予算で反復深化 (デフォルト暴走安全弁を上書き)
+                let outcome = match config.nodes {
+                    Some(node_budget) => engine.search_fixed_nodes_outcome(&mut pos, node_budget),
+                    None => engine.search_fixed_depth_outcome(&mut pos, config.depth),
+                };
                 let best_mv = outcome.best_move();
                 let eval_score = match outcome {
                     crate::search::SearchOutcome::Book { .. } => {

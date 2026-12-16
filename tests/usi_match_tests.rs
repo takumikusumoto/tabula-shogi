@@ -1785,11 +1785,24 @@ fn fault_records_are_bounded_while_total_faults_stays_exact() {
 
 #[cfg(unix)]
 fn write_executable_script(path: &std::path::Path, body: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    fs::write(path, body).expect("failed to write test script");
-    let mut perms = fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).expect("failed to chmod +x test script");
+    use std::io::Write;
+    use std::process::Stdio;
+    // Write and chmod inside an isolated child process so the multi-threaded test runner
+    // never holds a writable fd to `path` across concurrent `fork()` calls (prevents Linux ETXTBSY).
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", r#"cat > "$1" && chmod 0755 -- "$1""#, "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn /bin/sh to write test script");
+    child
+        .stdin
+        .take()
+        .expect("stdin piped")
+        .write_all(body.as_bytes())
+        .expect("failed to pipe test script body");
+    let status = child.wait().expect("failed to wait for test script writer");
+    assert!(status.success(), "test script writer failed: {status}");
 }
 
 #[cfg(unix)]

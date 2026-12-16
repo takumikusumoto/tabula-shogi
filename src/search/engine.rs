@@ -1,10 +1,12 @@
+use super::aspiration::AspirationWindow;
 use super::lmr::{LMR_MIN_DEPTH, LMR_MIN_MOVE_NUM, LmrInput, lmr_reduction};
 use super::ordering::{
-    CounterMoveTable, FROM_OR_DROP_COUNT, HistoryTable, MoveOrderer, apply_history_gravity,
-    history_bonus, move_from_or_drop_index,
+    CounterMoveTable, FROM_OR_DROP_COUNT, HistoryTable, MoveOrderer, MovePicker, PlyMoveScratch,
+    apply_history_gravity, history_bonus, move_from_or_drop_index,
 };
 use super::pruning::{
-    MovePruningInput, MovePruningNode, can_reverse_futility_prune, may_give_check,
+    MovePruningInput, MovePruningNode, NmpInput, can_null_move_prune, can_reverse_futility_prune,
+    may_give_check, nmp_child_depth, nmp_cutoff_score, refine_eval_with_tt,
 };
 use super::time_mgr::{TimeControl, TimeManager};
 use super::tt::{NodeType, TranspositionTable};
@@ -20,7 +22,6 @@ pub(crate) const MATE_SCORE: i32 = 28_000;
 
 // --- 探索パラメータ定数 ---
 const TIME_CHECK_INTERVAL: u64 = 1024;
-const ASPIRATION_DELTA: i32 = 35;
 const MATE_SCORE_TT_MARGIN: i32 = 500;
 const MAX_TIMED_DEPTH: u8 = 32;
 /// Check Extension の安全上限（`depth <= MAX_TIMED_DEPTH` の範囲で `negamax` 側の延長到達 ply を
@@ -169,6 +170,7 @@ struct RootSearchSpec {
     check_book: bool,
     dfpn_precheck: Option<DfpnPrecheck>,
     stop_on_mate: bool,
+    stop_on_single_move: bool,
     emit_pv: bool,
     advance_tt_generation: bool,
 }
@@ -201,9 +203,8 @@ pub struct SearchEngine {
     pub eval_mode: crate::eval::EvalMode,
     pub max_nodes: Option<u64>,
     pub use_book: bool,
-    halfkp_accumulators: Vec<crate::eval::HalfKPAccumulator>,
-    pub(super) ply_raw_moves: Vec<Vec<Move>>,
-    pub(super) ply_scored_moves: Vec<Vec<super::ordering::ScoredMove>>,
+    halfkp_acc_stack: crate::eval::HalfKPAccumulatorStack,
+    pub(super) ply_move_scratch: Vec<PlyMoveScratch>,
     /// ply 別の試行済み静手バッファ（再帰スタック外、2B パックドキー × 64 手 × 64 ply = 8 KiB）
     ply_tried_quiets: Box<[[PackedQuietKey; 64]; 64]>,
     null_move_history_len: Option<usize>,
@@ -234,9 +235,8 @@ impl SearchEngine {
             eval_mode: crate::eval::EvalMode::Hce,
             max_nodes: None,
             use_book: true,
-            halfkp_accumulators: vec![crate::eval::HalfKPAccumulator::empty(); 128],
-            ply_raw_moves: (0..66).map(|_| Vec::new()).collect(),
-            ply_scored_moves: (0..66).map(|_| Vec::new()).collect(),
+            halfkp_acc_stack: crate::eval::HalfKPAccumulatorStack::new(),
+            ply_move_scratch: (0..66).map(|_| PlyMoveScratch::default()).collect(),
             ply_tried_quiets: Box::new([[PackedQuietKey::EMPTY; 64]; 64]),
             null_move_history_len: None,
         };
@@ -257,11 +257,11 @@ impl SearchEngine {
     /// ルート局面でのアキュムレータ初期化 (探索開始時に一度だけ全計算)
     fn init_root_accumulator(&mut self, pos: &Position) {
         if let crate::eval::EvalMode::HalfKP(ref halfkp) = self.eval_mode {
-            self.halfkp_accumulators[0] = halfkp.compute_accumulators_full(pos);
+            self.halfkp_acc_stack.init_root(halfkp, pos);
         }
     }
 
-    /// 既に `pos.do_move(mv)` された局面上で HalfKP 差分更新・本体クロージャ実行・`undo_move` を行う共通ヘルパー
+    /// 既に `pos.do_move(mv)` された局面上で HalfKP 遅延差分記録・本体クロージャ実行・`undo_move` を行う共通ヘルパー
     #[inline(always)]
     fn run_with_applied_move<R>(
         &mut self,
@@ -270,12 +270,8 @@ impl SearchEngine {
         next_ply: usize,
         f: impl FnOnce(&mut Self, &mut Position) -> R,
     ) -> R {
-        if let crate::eval::EvalMode::HalfKP(ref halfkp) = self.eval_mode
-            && next_ply < self.halfkp_accumulators.len()
-            && next_ply > 0
-        {
-            self.halfkp_accumulators[next_ply] = self.halfkp_accumulators[next_ply - 1];
-            halfkp.update_accumulator_after_move(&mut self.halfkp_accumulators[next_ply], pos, mv);
+        if matches!(self.eval_mode, crate::eval::EvalMode::HalfKP(_)) {
+            self.halfkp_acc_stack.push_move(pos, mv, next_ply);
         }
         let result = f(self, pos);
         pos.undo_move();
@@ -353,11 +349,8 @@ impl SearchEngine {
             self.null_move_history_len = Some(pos.history.len());
         }
         pos.do_null_move();
-        if matches!(self.eval_mode, crate::eval::EvalMode::HalfKP(_))
-            && next_ply < self.halfkp_accumulators.len()
-            && next_ply > 0
-        {
-            self.halfkp_accumulators[next_ply] = self.halfkp_accumulators[next_ply - 1];
+        if matches!(self.eval_mode, crate::eval::EvalMode::HalfKP(_)) {
+            self.halfkp_acc_stack.push_null_move(next_ply);
         }
         let result = f(self, pos);
         pos.undo_null_move();
@@ -398,13 +391,12 @@ impl SearchEngine {
     #[cfg(debug_assertions)]
     #[inline(never)]
     fn debug_verify_halfkp_accumulator(
-        &self,
         halfkp: &crate::eval::HalfKPEvaluator,
+        acc: &crate::eval::HalfKPAccumulator,
         pos: &Position,
         ply: usize,
         diff_score: i32,
     ) {
-        let acc = &self.halfkp_accumulators[ply];
         debug_assert!(
             acc.computed[0] && acc.computed[1],
             "HalfKP incremental accumulator must be computed for both perspectives at ply {ply} (sfen={})",
@@ -437,19 +429,17 @@ impl SearchEngine {
         );
     }
 
-    /// ply指定による高速局面評価 (HalfKP差分アキュムレータ活用)
+    /// ply指定による高速局面評価 (HalfKP遅延差分アキュムレータ活用)
     #[inline(always)]
-    pub(super) fn evaluate_at_ply(&self, pos: &Position, ply: usize) -> i32 {
+    pub(super) fn evaluate_at_ply(&mut self, pos: &Position, ply: usize) -> i32 {
         match &self.eval_mode {
             crate::eval::EvalMode::Hce => crate::eval::Evaluator::evaluate(pos),
             crate::eval::EvalMode::Nnue(nnue) => nnue.evaluate(pos),
             crate::eval::EvalMode::HalfKP(halfkp) => {
-                if ply < self.halfkp_accumulators.len() && self.halfkp_accumulators[ply].computed[0]
-                {
-                    let diff_score =
-                        halfkp.evaluate_with_accumulator(pos, &self.halfkp_accumulators[ply]);
+                if let Some(acc) = self.halfkp_acc_stack.ensure_computed(halfkp, pos, ply) {
+                    let diff_score = halfkp.evaluate_with_accumulator(pos, acc);
                     #[cfg(debug_assertions)]
-                    self.debug_verify_halfkp_accumulator(halfkp, pos, ply, diff_score);
+                    Self::debug_verify_halfkp_accumulator(halfkp, acc, pos, ply, diff_score);
                     diff_score
                 } else {
                     #[cfg(debug_assertions)]
@@ -540,9 +530,7 @@ impl SearchEngine {
     pub fn clear(&mut self) {
         self.tt.clear();
         self.reset_heuristics();
-        for acc in &mut self.halfkp_accumulators {
-            *acc = crate::eval::HalfKPAccumulator::empty();
-        }
+        self.halfkp_acc_stack.clear();
     }
 
     /// 自己対局・再評価用の固定深さ詳細探索 (結果種別 SearchOutcome を直接返却)
@@ -573,6 +561,41 @@ impl SearchEngine {
                 require_near_king_guard: true,
             }),
             stop_on_mate: true,
+            stop_on_single_move: false,
+            emit_pv: false,
+            advance_tt_generation: true,
+        };
+        self.run_root_search(pos, &spec, &ctx, |_| {})
+    }
+
+    /// 自己対局用の固定ノード数反復深化探索（結果種別 SearchOutcome を直接返却）
+    /// `self.max_nodes` の暴走安全弁を上書きし、指定ノード予算内で反復深化を行う。
+    /// 詰み証明・単一合法手・最大深さ到達時は早期終了する。
+    pub fn search_fixed_nodes_outcome(
+        &mut self,
+        pos: &mut Position,
+        max_nodes: u64,
+    ) -> SearchOutcome {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let tc = TimeControl {
+            infinite: true,
+            ..Default::default()
+        };
+        let time_mgr = TimeManager::new(&tc, pos.side_to_move);
+        let ctx = SearchContext {
+            time_mgr: &time_mgr,
+            stop_flag: &stop_flag,
+            max_nodes: Some(max_nodes.max(1)),
+        };
+        let spec = RootSearchSpec {
+            start_depth: 1,
+            max_depth: MAX_TIMED_DEPTH,
+            use_aspiration: true,
+            check_time_budget: false,
+            check_book: self.use_book,
+            dfpn_precheck: None,
+            stop_on_mate: true,
+            stop_on_single_move: true,
             emit_pv: false,
             advance_tt_generation: true,
         };
@@ -731,6 +754,7 @@ impl SearchEngine {
             check_book: self.use_book,
             dfpn_precheck,
             stop_on_mate: true,
+            stop_on_single_move: false,
             emit_pv,
             advance_tt_generation: true,
         }
@@ -796,6 +820,7 @@ impl SearchEngine {
             check_book: false,
             dfpn_precheck: None,
             stop_on_mate: false,
+            stop_on_single_move: false,
             emit_pv: false,
             advance_tt_generation: false,
         };
@@ -881,17 +906,19 @@ impl SearchEngine {
                 }
             }
 
-            let mut alpha = -INF;
-            let mut beta = INF;
-            if spec.use_aspiration && depth >= 4 && best_score.abs() < MATE_SCORE - 200 {
-                alpha = (best_score - ASPIRATION_DELTA).max(-INF);
-                beta = (best_score + ASPIRATION_DELTA).min(INF);
-            }
+            let mut window = AspirationWindow::for_iteration(
+                spec.use_aspiration && completed_depth > 0,
+                depth,
+                best_score,
+            );
 
             self.order_root_moves(pos, &mut root_moves);
 
             let (iter_best_move, iter_score) = loop {
+                let alpha = window.alpha();
+                let beta = window.beta();
                 let mut current_alpha = alpha;
+                let mut loop_best_score = -INF;
                 let mut loop_best_move = None;
 
                 for (move_idx, &mv) in root_moves.iter().enumerate() {
@@ -929,6 +956,9 @@ impl SearchEngine {
                         break 'deepening;
                     }
 
+                    if score > loop_best_score {
+                        loop_best_score = score;
+                    }
                     if score > current_alpha {
                         current_alpha = score;
                         loop_best_move = Some(mv);
@@ -941,18 +971,16 @@ impl SearchEngine {
                     }
                 }
 
-                if current_alpha <= alpha {
-                    if alpha == -INF {
-                        break (loop_best_move, current_alpha);
-                    }
-                    alpha = -INF;
-                } else if current_alpha >= beta {
-                    if beta == INF {
-                        break (loop_best_move, current_alpha);
-                    }
-                    beta = INF;
-                } else {
-                    break (loop_best_move, current_alpha);
+                if !window.widen_on_fail(loop_best_score) {
+                    break (loop_best_move, loop_best_score);
+                }
+
+                if ctx.stop_flag.load(Ordering::Relaxed)
+                    || (spec.check_time_budget && ctx.time_mgr.is_time_up())
+                {
+                    ctx.stop_flag.store(true, Ordering::Relaxed);
+                    aborted_mid_iteration = true;
+                    break 'deepening;
                 }
             };
 
@@ -990,6 +1018,10 @@ impl SearchEngine {
             } else {
                 best_score = iter_score;
                 completed_depth = depth;
+            }
+
+            if spec.stop_on_single_move && root_moves.len() == 1 {
+                break;
             }
         }
 
@@ -1185,14 +1217,16 @@ impl SearchEngine {
         let is_pv = beta - alpha > 1;
         let orig_alpha = alpha;
 
-        // 置換表プローブ（PV ノードではカットオフを抑制し、tt_move と static_eval キャッシュのみ参照）
+        // 置換表プローブ（PV ノードではカットオフを抑制し、tt_move・static_eval キャッシュ・境界情報のみ参照）
         let mut tt_move = None;
         let mut tt_static_eval = None;
+        let mut tt_eval_bound = None;
         if let Some(entry) = self.tt.probe(pos.hash) {
             tt_move = entry.best_move;
             tt_static_eval = entry.static_eval;
+            let tt_score = Self::score_from_tt(entry.score, ply);
+            tt_eval_bound = Some((entry.node_type, tt_score));
             if !is_pv && entry.depth >= depth {
-                let tt_score = Self::score_from_tt(entry.score, ply);
                 match entry.node_type {
                     NodeType::Exact => return tt_score,
                     NodeType::LowerBound => {
@@ -1209,47 +1243,46 @@ impl SearchEngine {
             }
         }
 
-        // Null Move Pruning (パス枝刈り: R = 2)
-        if allow_null && !in_check && depth >= 3 && ply > 0 {
+        // 静的評価値の取得（非王手ノードで TT キャッシュが有効なら再評価を省略、未キャッシュ時は計算して TT へ保存・再利用）
+        let static_eval = if in_check {
+            None
+        } else if let Some(cached) = tt_static_eval {
+            Some(cached)
+        } else {
+            Some(self.evaluate_at_ply(pos, ply))
+        };
+
+        // TT 境界による評価値精緻化（NMP 判定のみに適用し、TT には元の static_eval をそのまま保存）
+        let nmp_eval = static_eval.map(|eval| refine_eval_with_tt(eval, tt_eval_bound));
+
+        // 構造化 Null Move Pruning (ADR-0010 第 2 層: 非PV・非王手・refined_eval >= beta・非詰み域・R = 3 + depth / 6)
+        if can_null_move_prune(NmpInput {
+            allow_null,
+            is_pv,
+            in_check,
+            depth,
+            ply,
+            beta,
+            refined_eval: nmp_eval,
+        }) {
+            let null_depth = nmp_child_depth(depth);
             let null_score = self.with_null_move(pos, ply + 1, |eng, p| {
-                -eng.negamax(
-                    p,
-                    depth.saturating_sub(3),
-                    -beta,
-                    -beta + 1,
-                    ply + 1,
-                    false,
-                    ctx,
-                )
+                -eng.negamax(p, null_depth, -beta, -beta + 1, ply + 1, false, ctx)
             });
 
             if ctx.stop_flag.load(Ordering::Relaxed) {
                 return 0;
             }
 
-            if null_score >= beta {
-                return beta; // パスしても相手が勝てない優勢局面なのでカットオフ
+            if let Some(cutoff_score) = nmp_cutoff_score(null_score, beta) {
+                return cutoff_score;
             }
         }
-
-        // 静的評価値の取得（非王手ノードで TT キャッシュが有効なら再評価を省略、未キャッシュ時は必要深さのみ計算）
-        let static_eval = if in_check {
-            None
-        } else if let Some(cached) = tt_static_eval {
-            Some(cached)
-        } else if depth <= 2 {
-            Some(self.evaluate_at_ply(pos, ply))
-        } else {
-            None
-        };
 
         // Reverse Futility Pruning (非PV・非王手・非詰み域の深さ1〜2で静的評価値が十分に高い場合はベータカット)
         if can_reverse_futility_prune(depth, is_pv, in_check, beta, static_eval) {
             return beta;
         }
-
-        // ply 別再利用バッファへ疑似合法手生成 + キャッシュ済み SEE スコアリング（スタック極小・ゼロ再アロケーション）
-        MoveGenerator::generate_pseudo_legal_moves_into(pos, &mut self.ply_raw_moves[ply]);
 
         let killer = if ply < 64 {
             self.killer_moves[ply]
@@ -1260,16 +1293,7 @@ impl SearchEngine {
         let counter_prev_mv = if allow_null { prev_mv } else { None };
         let counter_mv =
             counter_prev_mv.and_then(|pm| self.probe_counter_move(pos.side_to_move, pm));
-        MoveOrderer::score_into(
-            &self.ply_raw_moves[ply],
-            &mut self.ply_scored_moves[ply],
-            pos,
-            tt_move,
-            &killer,
-            counter_mv,
-            Some(&self.history),
-        );
-        let move_len = self.ply_scored_moves[ply].len();
+        let mut picker = MovePicker::new(tt_move, killer, counter_mv);
         let mut tried_quiet_count = 0usize;
 
         let mut best_move = None;
@@ -1278,8 +1302,9 @@ impl SearchEngine {
         let us = pos.side_to_move;
         let pruning_node = MovePruningNode::new(depth, is_pv, in_check, alpha, static_eval);
 
-        for idx in 0..move_len {
-            let scored = MoveOrderer::pick_best(&mut self.ply_scored_moves[ply], idx);
+        while let Some(scored) =
+            picker.next(pos, Some(&self.history), &mut self.ply_move_scratch[ply])
+        {
             let mv = scored.mv;
             let is_capture = pos.board[mv.to().index()].is_some();
             let is_quiet = !is_capture && !mv.is_promote();
@@ -1583,6 +1608,40 @@ mod tests {
         assert_eq!(pinned_pos.to_sfen(), orig_sfen);
     }
 
+    #[test]
+    fn search_engine_defers_halfkp_updates_and_shares_null_move_slot_zero_copy() {
+        let eval = Arc::new(HalfKPEvaluator::new());
+        let mut engine = SearchEngine::new(4).with_eval_mode(EvalMode::HalfKP(Arc::clone(&eval)));
+        let mut pos = Position::from_sfen(
+            "lnsg3nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b Pp 35",
+        )
+        .unwrap();
+        engine.init_root_accumulator(&pos);
+        assert_eq!(engine.halfkp_acc_stack.is_computed(0), [true, true]);
+
+        // Un-evaluated move must stay lazy; null move must share parent slot zero-copy;
+        // evaluating a deeper ply after a king move and null move must match full eval bit-exact.
+        let m1 = Move::from_usi("5h5i").unwrap(); // Legal Black king move (5i is empty)
+        assert!(MoveGenerator::generate_legal_moves(&mut pos).contains(&m1));
+        engine.with_move(&mut pos, m1, 1, |eng1, p1| {
+            assert_eq!(eng1.halfkp_acc_stack.is_computed(1), [false, false]);
+            let slot1 = eng1.halfkp_acc_stack.slot_index_for_ply(1);
+            assert_eq!(slot1, Some(1));
+            eng1.with_null_move(p1, 2, |eng2, p2| {
+                assert_eq!(eng2.halfkp_acc_stack.slot_index_for_ply(2), slot1);
+                let m3 = Move::from_usi("P*6e").unwrap(); // Legal Black drop after null move (no Black pawn on file 6)
+                assert!(MoveGenerator::generate_legal_moves(p2).contains(&m3));
+                eng2.with_move(p2, m3, 3, |eng3, p3| {
+                    assert_eq!(eng3.halfkp_acc_stack.is_computed(3), [false, false]);
+                    assert_eq!(eng3.evaluate_at_ply(p3, 3), eval.evaluate(p3));
+                    assert_eq!(eng3.halfkp_acc_stack.is_computed(3), [true, true]);
+                });
+            });
+            // Back at ply 1: Black king moved at ply 1 so slot 1 is still exact when evaluated directly
+            assert_eq!(eng1.evaluate_at_ply(p1, 1), eval.evaluate(p1));
+        });
+    }
+
     #[cfg(debug_assertions)]
     #[test]
     #[should_panic(expected = "HalfKP incremental")]
@@ -1597,31 +1656,70 @@ mod tests {
         engine.init_root_accumulator(&pos);
 
         // Intentionally corrupt the incremental accumulator to confirm the debug assertion fires.
-        engine.halfkp_accumulators[0].accumulation[0][0] += 1;
+        engine.halfkp_acc_stack.corrupt_slot_for_test(0);
         let _ = engine.evaluate_at_ply(&pos, 0);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "HalfKP incremental accumulator was not initialized")]
+    fn evaluate_at_ply_panics_in_debug_when_halfkp_root_not_initialized_even_after_king_move() {
+        let eval = Arc::new(HalfKPEvaluator::new());
+        let mut engine = SearchEngine::new(1).with_eval_mode(EvalMode::HalfKP(eval));
+        let mut pos = Position::from_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1").unwrap();
+        let king_mv = Move::from_usi("5i4i").unwrap();
+        engine.with_move(&mut pos, king_mv, 1, |eng, p| {
+            let _ = eng.evaluate_at_ply(p, 1);
+        });
     }
 
     #[test]
     fn search_engine_heuristic_arrays_stay_within_memory_budget() {
-        let engine = SearchEngine::new(1);
-        // ヒューリスティック配列（インラインおよびヒープ確保分を追加する際はここへ合算する）
-        let heuristic_bytes = std::mem::size_of_val(&engine.killer_moves)
-            + std::mem::size_of_val(&engine.counter_moves)
-            + std::mem::size_of_val(&engine.history)
-            + crate::search::lmr::lmr_table_bytes();
-        let ply_scratch_bytes = engine.ply_raw_moves.capacity() * std::mem::size_of::<Vec<Move>>()
-            + engine.ply_scored_moves.capacity()
-                * std::mem::size_of::<Vec<crate::search::ordering::ScoredMove>>()
-            + std::mem::size_of_val(&*engine.ply_tried_quiets);
+        let mut engine = SearchEngine::new(1).with_use_book(false);
+        let measure_bytes = |eng: &SearchEngine| -> (usize, usize) {
+            // ヒューリスティック配列（インラインおよびヒープ確保分を追加する際はここへ合算する）
+            let heuristic_bytes = std::mem::size_of_val(&eng.killer_moves)
+                + std::mem::size_of_val(&eng.counter_moves)
+                + std::mem::size_of_val(&eng.history)
+                + crate::search::lmr::lmr_table_bytes();
+            let inner_scratch_bytes: usize = eng
+                .ply_move_scratch
+                .iter()
+                .map(PlyMoveScratch::heap_bytes)
+                .sum();
+            let ply_scratch_bytes = eng.ply_move_scratch.capacity()
+                * std::mem::size_of::<PlyMoveScratch>()
+                + inner_scratch_bytes
+                + std::mem::size_of_val(&*eng.ply_tried_quiets)
+                + eng.halfkp_acc_stack.heap_bytes();
+            (heuristic_bytes + ply_scratch_bytes, inner_scratch_bytes)
+        };
+
+        let (fresh_total, _) = measure_bytes(&engine);
         assert!(
-            heuristic_bytes + ply_scratch_bytes < MAX_SEARCH_HEURISTIC_BYTES,
-            "SearchEngine heuristic + scratch tables ({} B) must stay below 1 MiB",
-            heuristic_bytes + ply_scratch_bytes
+            fresh_total < MAX_SEARCH_HEURISTIC_BYTES,
+            "Fresh SearchEngine heuristic + scratch tables ({fresh_total} B) must stay below 1 MiB"
         );
         assert!(
             std::mem::size_of::<SearchEngine>() < MAX_SEARCH_ENGINE_INLINE_BYTES,
             "SearchEngine inline size ({} B) must stay below 1 MiB",
             std::mem::size_of::<SearchEngine>()
+        );
+
+        // 実探索後の内部 ply_move_scratch ヒープ確保量も含めて 1 MiB 未満を維持すること
+        let mut pos = Position::from_sfen(
+            "lnsg3nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b Pp 35",
+        )
+        .unwrap();
+        let _ = engine.search_fixed_depth_outcome(&mut pos, 3);
+        let (post_search_total, post_inner_bytes) = measure_bytes(&engine);
+        assert!(
+            post_inner_bytes > 0,
+            "midgame depth-3 search must populate inner PlyMoveScratch buffers"
+        );
+        assert!(
+            post_search_total < MAX_SEARCH_HEURISTIC_BYTES,
+            "Post-search SearchEngine heuristic + scratch tables ({post_search_total} B, inner={post_inner_bytes} B) must stay below 1 MiB"
         );
     }
 
@@ -1668,7 +1766,7 @@ mod tests {
     #[test]
     fn quiet_drop_cutoff_records_killer_countermove_and_applies_malus_to_failed_quiets() {
         let mut pos = Position::from_sfen(
-            "lnsg3nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b Pp 35",
+            "lns4nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b GPp 35",
         )
         .unwrap();
         let mut engine = SearchEngine::new(4).with_use_book(false);
@@ -2303,5 +2401,306 @@ mod tests {
             "Warm TT ply=132 depth 4 exploded to {} nodes (expected < 200,000)",
             engine.nodes()
         );
+    }
+
+    #[test]
+    fn negamax_staged_picker_handles_colliding_tt_and_only_legal_bad_capture_stage5() {
+        // 1. Only legal move is a Stage-5 bad capture (4h Rook takes 5h Pawn defended by 5g Gold; SEE = -900 < 0).
+        //    Black King at 5i is in check from 5h Pawn; 6h/6i are cut off by 6a Rook, 4i by 2g Bishop,
+        //    and 5h is defended by 5g Gold, so 4h5h is the unique legal evasion.
+        let sfen = "k2r5/9/9/9/9/9/4g2b1/4pR3/4K4 b - 1";
+        let mut pos = Position::from_sfen(sfen).unwrap();
+        assert!(pos.is_in_check(Color::Black));
+        assert!(!pos.is_in_check(Color::White));
+        let legal = MoveGenerator::generate_legal_moves(&mut pos);
+        let only_mv = Move::from_usi("4h5h").unwrap();
+        assert_eq!(
+            legal,
+            vec![only_mv],
+            "fixture must have unique legal move 4h5h"
+        );
+        assert!(
+            super::super::see::SEE::evaluate(&pos, only_mv) < 0,
+            "4h5h must be a Stage-5 bad capture (SEE < 0)"
+        );
+
+        let mut engine = SearchEngine::new(2).with_use_book(false);
+        // Inject an illegal/colliding TT move and bogus killers to prove Stage 1/3 reject safely
+        // and Stage 5 still finds the sole legal move (no false stalemate loss at ply 1).
+        engine.tt.store(
+            pos.hash,
+            0,
+            0,
+            None,
+            NodeType::UpperBound,
+            Some(Move::from_usi("1a9i+").unwrap()),
+        );
+        engine.killer_moves[1] = [
+            Some(Move::from_usi("P*5e").unwrap()),
+            Some(Move::from_usi("9i9h").unwrap()),
+        ];
+
+        let score = with_infinite_ctx(pos.side_to_move, |ctx| {
+            engine.negamax(&mut pos, 1, -INF, INF, 1, false, ctx)
+        });
+        assert!(
+            score > -MATE_SCORE + 1,
+            "sole legal Stage-5 bad capture must be played, not misreported as no-legal-moves loss at ply 1 (got {score})"
+        );
+        assert_eq!(
+            engine.tt.probe(pos.hash).and_then(|e| e.best_move),
+            Some(only_mv),
+            "TT must record the sole legal Stage-5 move 4h5h"
+        );
+
+        // 2. Colliding TT move + HalfKP accumulator lockstep verification
+        let eval = Arc::new(HalfKPEvaluator::new());
+        let mut hk_pos = Position::from_sfen(
+            "lnsg3nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b Pp 35",
+        )
+        .unwrap();
+        let orig_sfen = hk_pos.to_sfen();
+        let mut hk_engine = SearchEngine::new(2)
+            .with_use_book(false)
+            .with_eval_mode(EvalMode::HalfKP(Arc::clone(&eval)));
+        hk_engine.init_root_accumulator(&hk_pos);
+        hk_engine.tt.store(
+            hk_pos.hash,
+            0,
+            0,
+            None,
+            NodeType::UpperBound,
+            Some(Move::from_usi("1a9i+").unwrap()),
+        );
+        hk_engine.killer_moves[1] = [
+            Some(Move::from_usi("R*5e").unwrap()),
+            Some(Move::from_usi("2h2c+").unwrap()),
+        ];
+        let _ = with_infinite_ctx(hk_pos.side_to_move, |ctx| {
+            hk_engine.negamax(&mut hk_pos, 2, -INF, INF, 1, true, ctx)
+        });
+        assert_eq!(hk_pos.to_sfen(), orig_sfen);
+        assert_eq!(
+            hk_engine.evaluate_at_ply(&hk_pos, 0),
+            eval.evaluate(&hk_pos)
+        );
+    }
+
+    #[test]
+    fn negamax_structured_nmp_enforces_pv_static_eval_mate_window_and_depth_only_reduction() {
+        // 1a 後手玉・5i 先手玉・5h 先手金（双方非王手・1 手で王手不可のため depth=3 子ノードで Check Extension が起きない）
+        let sfen = "8k/9/9/9/9/9/9/4G4/4K4 b - 1";
+        let check_pos = Position::from_sfen(sfen).unwrap();
+        assert!(!check_pos.is_in_check(Color::Black) && !check_pos.is_in_check(Color::White));
+
+        let run_case = |depth: u8, alpha: i32, beta: i32, allow_null: bool| -> (i32, u64) {
+            let mut pos = Position::from_sfen(sfen).unwrap();
+            let mut engine = SearchEngine::new(2).with_use_book(false);
+            let score = with_infinite_ctx(pos.side_to_move, |ctx| {
+                engine.negamax(&mut pos, depth, alpha, beta, 1, allow_null, ctx)
+            });
+            (score, engine.nodes())
+        };
+
+        // 1. 非PV・static_eval >= beta・非詰み域 (depth=3, [0, 1]): NMP 発動し fail-hard beta=1 で即カット
+        let (nmp_score, nmp_nodes) = run_case(3, 0, 1, true);
+        let (_, no_nmp_nodes) = run_case(3, 0, 1, false);
+        assert_eq!(nmp_score, 1, "structured NMP cutoff must return beta");
+        assert_eq!(
+            nmp_nodes, 3,
+            "depth=3 NMP cutoff via qsearch stand-pat must finish in 3 nodes (parent + null negamax(0) + qsearch)"
+        );
+        assert!(
+            nmp_nodes < no_nmp_nodes,
+            "structured NMP must visit fewer nodes than allow_null=false (nmp={nmp_nodes}, no_nmp={no_nmp_nodes})"
+        );
+
+        // 2. PV 窓 (beta - alpha > 1): static_eval >= beta でも NMP は発火しない
+        let (_, pv_allow_nodes) = run_case(3, -10, 1, true);
+        let (_, pv_disallow_nodes) = run_case(3, -10, 1, false);
+        assert_eq!(
+            pv_allow_nodes, pv_disallow_nodes,
+            "PV node must suppress NMP completely"
+        );
+
+        // 3. static_eval < beta (beta = 2001): NMP は発火しない
+        let (_, low_eval_allow_nodes) = run_case(3, 2_000, 2_001, true);
+        let (_, low_eval_disallow_nodes) = run_case(3, 2_000, 2_001, false);
+        assert_eq!(
+            low_eval_allow_nodes, low_eval_disallow_nodes,
+            "static_eval < beta must suppress NMP completely"
+        );
+
+        // 4. 負の詰み域ゼロ窓 (beta <= -(MATE_SCORE - 200)): static_eval >= beta でも NMP は発火しない
+        let neg_mate_beta = -(MATE_SCORE - 10);
+        let (_, neg_mate_allow) = run_case(3, neg_mate_beta - 1, neg_mate_beta, true);
+        let (_, neg_mate_disallow) = run_case(3, neg_mate_beta - 1, neg_mate_beta, false);
+        assert_eq!(
+            neg_mate_allow, neg_mate_disallow,
+            "negative mate beta window must suppress NMP"
+        );
+
+        // 5. 深さのみ依存 R = 3 + depth / 6（cp 評価差割戻し項なし）の検証:
+        //    null_move 後の子局面ハッシュに保存される TT 深さで残深さ depth.saturating_sub(1 + R) を直接検証
+        let mut null_probe = Position::from_sfen(sfen).unwrap();
+        null_probe.do_null_move();
+        let null_hash = null_probe.hash;
+
+        let probe_null_child_depth = |depth: u8, beta: i32| -> Option<u8> {
+            let mut pos = Position::from_sfen(sfen).unwrap();
+            let mut engine = SearchEngine::new(2).with_use_book(false);
+            with_infinite_ctx(pos.side_to_move, |ctx| {
+                let _ = engine.negamax(&mut pos, depth, beta - 1, beta, 1, true, ctx);
+            });
+            engine.tt.probe(null_hash).map(|e| e.depth)
+        };
+
+        // depth=4: R=3 -> child_depth=0 (qsearch: negamax TT 未格納)
+        assert_eq!(
+            probe_null_child_depth(4, 1),
+            None,
+            "depth=4 with R=3+4/6=3 must search null child at depth 0 (qsearch)"
+        );
+        // depth=5: R=3 -> child_depth=1
+        assert_eq!(
+            probe_null_child_depth(5, 1),
+            Some(1),
+            "depth=5 with R=3+5/6=3 must search null child at depth 1"
+        );
+        // depth=6: R=4 -> child_depth=1
+        assert_eq!(
+            probe_null_child_depth(6, 1),
+            Some(1),
+            "depth=6 with R=3+6/6=4 must search null child at depth 1"
+        );
+        // depth=7: R=4 -> child_depth=2（巨大な eval - beta 差でも cp 割戻し項により縮小しない）
+        assert_eq!(
+            probe_null_child_depth(7, 1),
+            Some(2),
+            "depth=7 with R=3+7/6=4 must search null child at depth 2"
+        );
+        assert_eq!(
+            probe_null_child_depth(7, -10_000),
+            Some(2),
+            "large (static_eval - beta) must NOT add any centipawn-difference reduction to R"
+        );
+    }
+
+    #[test]
+    fn negamax_nmp_caches_static_eval_at_depth3_refines_with_tt_and_suppresses_false_mate() {
+        let sfen = "8k/9/9/9/9/9/9/4G4/4K4 b - 1";
+        let base_pos = Position::from_sfen(sfen).unwrap();
+        let raw_eval = SearchEngine::new(1).evaluate(&base_pos);
+        assert!(raw_eval > 100, "fixture must have positive static_eval");
+
+        let mut null_probe = base_pos.clone();
+        null_probe.do_null_move();
+        let null_hash = null_probe.hash;
+
+        // 1. depth=3 非王手ノードでも static_eval が TT キャッシュへ保存される
+        {
+            let mut pos = base_pos.clone();
+            let mut engine = SearchEngine::new(2).with_use_book(false);
+            with_infinite_ctx(pos.side_to_move, |ctx| {
+                let _ = engine.negamax(&mut pos, 3, -INF, INF, 1, false, ctx);
+            });
+            let entry = engine
+                .tt
+                .probe(pos.hash)
+                .expect("depth=3 search must store TT entry");
+            assert_eq!(
+                entry.static_eval,
+                Some(raw_eval),
+                "depth >= 3 non-check node must populate TT static_eval cache"
+            );
+        }
+
+        // 2. TT UpperBound < beta は refined_eval を下げて NMP を抑止しつつ、TT の raw static_eval は汚染しない
+        {
+            let run_with_upper_bound = |allow_null: bool| -> (u64, Option<i32>) {
+                let mut pos = base_pos.clone();
+                let mut eng = SearchEngine::new(2).with_use_book(false);
+                eng.tt
+                    .store(pos.hash, 1, -50, Some(raw_eval), NodeType::UpperBound, None);
+                with_infinite_ctx(pos.side_to_move, |ctx| {
+                    let _ = eng.negamax(&mut pos, 3, 0, 1, 1, allow_null, ctx);
+                });
+                (
+                    eng.nodes(),
+                    eng.tt.probe(pos.hash).and_then(|e| e.static_eval),
+                )
+            };
+
+            let (nodes_no_null, _) = run_with_upper_bound(false);
+            let (nodes_with_null, stored_static_eval) = run_with_upper_bound(true);
+
+            assert_eq!(
+                nodes_with_null, nodes_no_null,
+                "TT UpperBound below beta must refine eval downward and suppress NMP"
+            );
+            assert_eq!(
+                stored_static_eval,
+                Some(raw_eval),
+                "TT must keep raw static_eval rather than refined_eval"
+            );
+        }
+
+        // 3. TT LowerBound >= beta は raw_eval < beta でも refined_eval を引き上げて NMP を発火させる
+        {
+            let high_beta = raw_eval + 200;
+            let mut pos = base_pos.clone();
+            let mut engine = SearchEngine::new(2).with_use_book(false);
+            engine.tt.store(
+                pos.hash,
+                1,
+                high_beta + 50,
+                Some(raw_eval),
+                NodeType::LowerBound,
+                None,
+            );
+            // null child が即座に fail-high (-(- (high_beta + 100)) >= high_beta) となる TT エントリを注入
+            engine.tt.store(
+                null_hash,
+                5,
+                -(high_beta + 100),
+                None,
+                NodeType::Exact,
+                None,
+            );
+            let score = with_infinite_ctx(pos.side_to_move, |ctx| {
+                engine.negamax(&mut pos, 5, high_beta - 1, high_beta, 1, true, ctx)
+            });
+            assert_eq!(
+                score, high_beta,
+                "TT LowerBound >= beta must refine eval upward and enable NMP cutoff"
+            );
+            assert_eq!(
+                engine.nodes(),
+                2,
+                "refined NMP cutoff via TT hit on null child must finish in 2 nodes"
+            );
+        }
+
+        // 4. 偽詰みスコア遮断: null_move 子探索が詰みスコアを返しても、NMP は fail-hard の beta を返す
+        {
+            let mut pos = base_pos.clone();
+            let mut engine = SearchEngine::new(2).with_use_book(false);
+            // null child が「後手詰まされ (-MATE_SCORE + 2)」を返す -> 親視点 null_score = +MATE_SCORE - 2
+            engine.tt.store(
+                null_hash,
+                5,
+                SearchEngine::score_to_tt(-MATE_SCORE + 2, 2),
+                None,
+                NodeType::Exact,
+                None,
+            );
+            let score = with_infinite_ctx(pos.side_to_move, |ctx| {
+                engine.negamax(&mut pos, 5, 0, 1, 1, true, ctx)
+            });
+            assert_eq!(
+                score, 1,
+                "NMP must clamp false mate score from null search to beta=1 (got {score})"
+            );
+        }
     }
 }

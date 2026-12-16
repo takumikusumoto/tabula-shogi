@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-16
+
+> **Note**: 本リリースは `v0.4.0` の初代学習済み HalfKP 評価モデル（`TABU_HK2`・Gen 62・`tabula-shogi-halfkp-hk2-g62-2285d0da`）をそのまま流用する **エンジン単独の Patch リリース** です（モデルの再学習・再配布なし）。Pure Rust の第 1 層高速化と HalfKP 基準の探索整理により、同一モデル条件の対 `v0.4.0` 多層認定で **`+184〜+199 Elo`**（STC `+184.20 Elo` / LTC `+199.07 Elo` / 秒読み 3 秒 `+198.28 Elo`、異常終局 0 件）および Cold `bench --depth 8` 所要時間 **`2.08 倍`** 高速化を達成しました。
+>
+> **導入手順（3 ステップ）**:
+> 1. 本リリースの OS 別エンジンアーカイブをダウンロードして展開します（`tabula-shogi.exe` または `tabula-shogi`）。
+> 2. `v0.4.0` リリースで配布済みのモデル ZIP（`tabula-shogi-halfkp-hk2-g62-2285d0da.zip`）をエンジン本体と同じフォルダへ展開します（既存の `models/best_halfkp.bin` がある場合はそのまま引き継げます）。
+> 3. ShogiHome 等の USI GUI へ登録し、起動時 USI 応答に `info string Loaded HalfKP: ... (2285d0da)` が表示されることを確認します（モデル未配置時は従来通り `HCE` で起動します）。
+
+### Added
+
+- **Pure Rust 第 1 層高速化（Lazy Accumulator Update・AVX2 SIMD・5 段階 Staged Move Generation）**:
+  - HalfKP 差分アキュムレータの遅延更新（Lazy Accumulator Update）、Null Move 時のゼロコピー共有、および単一パス融合差分更新を導入（スカラー参照とのビット完全一致を維持）。
+  - 外部クレートなしの Pure Rust `std::arch` AVX2 SIMD 推論カーネル（実行時 CPU 機能判定・非 AVX2 / 非 x86_64 環境向けポータブルスカラーフォールバック・32 バイト境界アライメント・`i64` 拡幅によるオーバーフロー耐性）を単一モジュールへ隔離実装し、境界値（`±32767`・負数丸めタイ）を含む `TABU_HK2` ビット完全一致を保証。
+  - `negamax` へ 5 段階の段階的指し手生成（`MovePicker`：TT 手 → 戦術手／SEE 選別 → Killer／Countermove → 静手 → 劣勢捕獲手）と厳密な擬似合法手検証器（`is_pseudo_legal`）を導入。
+- **自己対局の固定ノード数モード（後方互換 CLI 拡張）**:
+  - `selfplay --nodes <N>` および `loop --selfplay-nodes <N>` を追加（既定オフで既存固定深さ挙動・学習データ形式・14 列サマリ CSV との完全後方互換を維持、序盤温度サンプリング手数は浅い固定深さを保持し、`0` 指定は Fail-Closed 拒否）。
+
+### Changed
+
+- **HalfKP 基準での普遍 αβ 探索整理（`v0.4.0` HalfKP Champion 基準・単一 SPRT H1 通過のみ採択）**:
+  - 構造化 Null Move Pruning（普遍構造ガード・深さのみ依存 `R = 3 + depth / 6`）および置換表静的評価精緻化（TT Evaluation Refinement）を導入。
+  - Aspiration Window を段階幾何倍拡（`120 → 240 → ±INF`）へ刷新。
+- **多層 SPRT 認定・ベンチマーク監査結果（対 `v0.4.0`・同一 HalfKP Champion `tabula-shogi-halfkp-hk2-g62-2285d0da`・`OwnBook=false`・`Threads=1`・SPRT `[0, 15]`・`alpha=beta=0.05`・全 378 局・異常終局 0 件）**:
+  - **STC（`10s+0.1s`・Hash 16 MiB）**: **`+184.20 Elo`**（`102-35-1`, 勝率 `74.28%`, `LLR = +3.003`）
+  - **LTC（`60s+0.6s`・Hash 32 MiB）**: **`+199.07 Elo`**（`86-27-1`, 勝率 `75.88%`, `LLR = +3.094`）
+  - **秒読み `3000ms`（Hash 32 MiB）**: **`+198.28 Elo`**（`95-30-1`, 勝率 `75.79%`, `LLR = +3.025`）
+  - **速度・ノード・メモリ（5 回中央値）**: Cold `bench --depth 8`（Hash 64 MiB）で **`1,238,245 NPS`**（`v0.4.0` 同環境 `807,560 NPS` 比 **`1.53×`**／`v0.4.0` 公開値 `812,884 NPS` 比 **`1.52×`**）・ノード `-26.30%`（`618,383 → 455,745`, 4 局面幾何平均 `-20.97%`, 単一局面 `+20%` 超回帰 0 件）・所要時間 **`2.08×` 高速化**（`0.766s → 0.368s`）・Peak RSS **`117.59 MiB`**（< 500 MiB）。Warm `bench --warm`（22 手連続・`depth 5`・Hash 16 MiB）で **`929,780 NPS`**（`v0.4.0` 比 **`1.39×`**）・ノード `-18.43%`（`348,115 → 283,962`, 幾何平均 `-20.51%`）・所要時間 **`1.71×` 高速化**（`0.521s → 0.305s`）・Peak RSS **`69.73 MiB`**（< 500 MiB）。
+
+### Fixed
+
+- 静手オーダリングに残存していた HCE 時代の敵陣駒打ち固定加点（`ENEMY_ZONE_DROP_BONUS`）および探索内で到達不能だった非捕獲成り SEE 分岐を撤廃（非劣化 SPRT 合格および 0 ノード差分検証済み）。
+
 ## [0.4.0] - 2026-12-07
 
 > **Note**: 本リリースより、完全 Tabula Rasa（自己対局・自己探索のみ、外部モデル／棋譜／定跡ゼロ）で育成・多層 5 ゲート認定を完了した **初代学習済み HalfKP 評価モデル（`TABU_HK2`・Gen 62・`tabula-shogi-halfkp-hk2-g62-2285d0da`）** を OS 非依存の別アセットとして初回配布します。エンジン本体と同じフォルダへモデル ZIP を展開すると `models/best_halfkp.bin` が自動認識され、起動時 USI 応答に `info string Loaded HalfKP: ... (2285d0da)` が表示されます（モデル未配置時は従来通り `HCE` で起動します）。

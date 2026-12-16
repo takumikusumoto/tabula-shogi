@@ -453,12 +453,20 @@ impl Position {
         if let Some(from_sq) = mv.from() {
             // 通常移動
             let piece = self.board[from_sq.index()].expect("Move from piece must exist");
+            debug_assert_eq!(
+                piece.color, us,
+                "do_move: moving piece {piece:?} on {from_sq} does not belong to {us:?} (mv={mv})"
+            );
             self.board[from_sq.index()] = None;
             self.hash ^= keys.piece_key(from_sq, piece);
 
             // 駒の捕獲チェック
             let to_sq = mv.to();
             if let Some(cap) = self.board[to_sq.index()] {
+                debug_assert_ne!(
+                    cap.color, us,
+                    "do_move: cannot capture own piece {cap:?} on {to_sq} (mv={mv})"
+                );
                 captured = Some(cap);
                 self.hash ^= keys.piece_key(to_sq, cap);
 
@@ -492,7 +500,15 @@ impl Position {
             // 駒打ち
             let drop_pt = mv.drop_piece().expect("Drop move must have piece type");
             let to_sq = mv.to();
+            debug_assert!(
+                self.board[to_sq.index()].is_none(),
+                "do_move: drop move {mv} targets occupied square {to_sq}"
+            );
             let h_idx = drop_pt.hand_index().expect("Drop piece has hand index");
+            debug_assert!(
+                self.hand[us.index()][h_idx] > 0,
+                "do_move: drop move {mv} with empty {drop_pt:?} hand for {us:?}"
+            );
 
             let old_count = self.hand[us.index()][h_idx] as usize;
             self.hash ^= keys.hand_key(us, drop_pt, old_count);
@@ -590,5 +606,40 @@ impl Position {
         self.side_to_move = self.side_to_move.opposite();
         self.hash ^= keys.side_to_move;
         self.ply -= 1;
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "cannot capture own piece")]
+    fn do_move_panics_in_debug_on_self_capture() {
+        let mut pos = Position::startpos();
+        // 5i is Black King, 4i is Black Gold
+        pos.do_move(Move::from_usi("5i4i").unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "does not belong to")]
+    fn do_move_panics_in_debug_on_moving_opponent_piece() {
+        let mut pos = Position::startpos();
+        // Black to move, 3c is a White pawn
+        pos.do_move(Move::from_usi("3c3d").unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "targets occupied square")]
+    fn do_move_panics_in_debug_on_drop_onto_occupied_square() {
+        let mut pos = Position::from_sfen("4k4/9/9/9/9/9/9/9/4K4 b P 1").unwrap();
+        pos.do_move(Move::from_usi("P*5i").unwrap());
+    }
+
+    #[test]
+    #[should_panic(expected = "with empty")]
+    fn do_move_panics_in_debug_on_drop_from_empty_hand() {
+        let mut pos = Position::from_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1").unwrap();
+        pos.do_move(Move::from_usi("P*5e").unwrap());
     }
 }

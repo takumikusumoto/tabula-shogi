@@ -45,6 +45,7 @@ impl SelfPlayManager {
     /// 自己対局バッチセッションを fail-closed に実行
     /// 出力ファイルオープン障害、書き込み/検証エラー、ワーカースレッド異常時は `Err` を返す。
     pub fn run(config: SelfPlayConfig) -> Result<SelfPlayStats, String> {
+        config.validate()?;
         let start_time = Instant::now();
         let num_games = config.num_games;
         let num_threads = config.threads.clamp(1, 64);
@@ -66,10 +67,19 @@ impl SelfPlayManager {
             return Ok(SelfPlayStats::default());
         }
 
+        let search_mode = match config.nodes {
+            Some(nodes) => format!("FixedNodes({nodes}, opening depth {})", config.depth),
+            None => format!("FixedDepth({})", config.depth),
+        };
         println!("=== TabulaShogi Self-Play Pipeline ===");
         println!(
-            "Games: {}, Threads: {}, Depth: {}, RandomOpening: {} plies, StartGameId: {}",
-            num_games, num_threads, config.depth, config.random_opening_plies, config.start_game_id
+            "Games: {}, Threads: {}, Depth: {}, SearchMode: {}, RandomOpening: {} plies, StartGameId: {}",
+            num_games,
+            num_threads,
+            config.depth,
+            search_mode,
+            config.random_opening_plies,
+            config.start_game_id
         );
         if let Some(ref csa) = config.csa_output {
             println!("CSA Output: {csa}");

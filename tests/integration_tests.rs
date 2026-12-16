@@ -486,6 +486,11 @@ mod tests {
             "Capture with promotion must include PROMOTION_SEE_VALUE in SEE evaluation"
         );
         assert!(val_promote > 0);
+
+        // 非捕獲成り（空きマスへの成り）には固定ボーナスを付与しない (0)
+        let quiet_promo_pos =
+            Position::from_sfen("k8/9/9/4P4/9/9/9/9/8K b - 1").expect("Valid test SFEN");
+        assert_eq!(SEE::evaluate(&quiet_promo_pos, mv_promote), 0);
     }
 
     #[test]

@@ -1047,7 +1047,7 @@ impl HalfKPTrainer {
                     .round()
                     .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
             }
-            quantized_feats.push(q_row);
+            quantized_feats.push(crate::eval::HalfKPFeatureRow(q_row));
         }
 
         let mut quantized_biases = [0i16; HALFKP_HIDDEN_SIZE];

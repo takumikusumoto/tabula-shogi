@@ -55,16 +55,15 @@ fn quiescence_inner(
     }
 
     // 取り合い（捕獲手のみ、非捕獲成り・駒打ちなし）を ply 別再利用バッファへ直接生成
-    MoveGenerator::generate_capture_pseudo_legal_moves_into(pos, &mut engine.ply_raw_moves[ply]);
-    MoveOrderer::score_tactical_into(
-        &engine.ply_raw_moves[ply],
-        &mut engine.ply_scored_moves[ply],
-        pos,
-    );
-    let move_len = engine.ply_scored_moves[ply].len();
+    let move_len = {
+        let scratch = &mut engine.ply_move_scratch[ply];
+        MoveGenerator::generate_capture_pseudo_legal_moves_into(pos, &mut scratch.raw);
+        MoveOrderer::score_tactical_into(&scratch.raw, &mut scratch.scored, pos);
+        scratch.scored.len()
+    };
 
     for idx in 0..move_len {
-        let scored = MoveOrderer::pick_best(&mut engine.ply_scored_moves[ply], idx);
+        let scored = MoveOrderer::pick_best(&mut engine.ply_move_scratch[ply].scored, idx);
         // SEE Pruning: score_tactical_into は SEE < 0 の駒取りに必ず負スコアを割り当てる
         // pick_best は降順で返すため、最初の負スコア到達時点で残りの全手も SEE < 0
         if scored.score < 0 {
@@ -103,23 +102,26 @@ fn quiescence_in_check(
     qply: usize,
     ctx: &SearchContext,
 ) -> i32 {
-    MoveGenerator::generate_pseudo_legal_moves_into(pos, &mut engine.ply_raw_moves[ply]);
-    MoveOrderer::score_into(
-        &engine.ply_raw_moves[ply],
-        &mut engine.ply_scored_moves[ply],
-        pos,
-        None,
-        &[None, None],
-        None,
-        Some(&engine.history),
-    );
-    let move_len = engine.ply_scored_moves[ply].len();
+    let move_len = {
+        let scratch = &mut engine.ply_move_scratch[ply];
+        MoveGenerator::generate_pseudo_legal_moves_into(pos, &mut scratch.raw);
+        MoveOrderer::score_into(
+            &scratch.raw,
+            &mut scratch.scored,
+            pos,
+            None,
+            &[None, None],
+            None,
+            Some(&engine.history),
+        );
+        scratch.scored.len()
+    };
 
     let mut best_score = -MATE_SCORE + (ply as i32);
     let mut legal_moves = 0usize;
 
     for idx in 0..move_len {
-        let scored = MoveOrderer::pick_best(&mut engine.ply_scored_moves[ply], idx);
+        let scored = MoveOrderer::pick_best(&mut engine.ply_move_scratch[ply].scored, idx);
         let Some(score) = engine.with_pseudo_legal_move(pos, scored.mv, ply + 1, |eng, p| {
             -quiescence_inner(eng, p, -beta, -alpha, ply + 1, qply + 1, ctx)
         }) else {

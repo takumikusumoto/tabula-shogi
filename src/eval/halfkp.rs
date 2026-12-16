@@ -1,4 +1,5 @@
 use crate::board::Position;
+use crate::eval::halfkp_simd;
 use crate::eval::sha256::{HashingReader, SHA256_STREAM_CHUNK_BYTES};
 use crate::types::{Color, Move, Piece, PieceType, Square};
 use std::io::{self, BufReader, Read, Write};
@@ -42,13 +43,88 @@ const _: () = assert!(HALFKP_EXPECTED_FILE_BYTES == 52_255_508);
 pub const MAX_EVAL_CP: i32 = 27_000;
 pub const RESIDUAL_BOUND_CP: i32 = 25_000;
 
+/// Maximum search ply depth tracked by [`HalfKPAccumulatorStack`].
+pub const HALFKP_ACC_STACK_LEN: usize = 128;
+
 /// 前活性を i32 で保持する堅牢な差分アキュムレータ
 /// - i16 飽和加算の不可逆性を完全に排除し、可逆な線形加減算を保証
 /// - Q6 ClippedReLU [0, 4096] は評価値推論時に適用
+/// - 32B 境界整列により AVX2 キャッシュライン整合を維持
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, align(32))]
 pub struct HalfKPAccumulator {
     pub accumulation: [[i32; HALFKP_HIDDEN_SIZE]; 2],
     pub computed: [bool; 2],
+}
+const _: () = assert!(std::mem::align_of::<HalfKPAccumulator>() == 32);
+
+/// 32B 境界に整列した 1 特徴量分の HalfKP 重み行（256 B / 行、パディングゼロ）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, align(32))]
+pub struct HalfKPFeatureRow(pub [i16; HALFKP_HIDDEN_SIZE]);
+const _: () = assert!(
+    std::mem::size_of::<HalfKPFeatureRow>() == HALFKP_HIDDEN_SIZE * std::mem::size_of::<i16>()
+        && std::mem::align_of::<HalfKPFeatureRow>() == 32
+);
+
+impl HalfKPFeatureRow {
+    pub const ZERO: Self = Self([0i16; HALFKP_HIDDEN_SIZE]);
+}
+
+impl Default for HalfKPFeatureRow {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+impl From<[i16; HALFKP_HIDDEN_SIZE]> for HalfKPFeatureRow {
+    #[inline(always)]
+    fn from(row: [i16; HALFKP_HIDDEN_SIZE]) -> Self {
+        Self(row)
+    }
+}
+
+impl std::ops::Deref for HalfKPFeatureRow {
+    type Target = [i16; HALFKP_HIDDEN_SIZE];
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for HalfKPFeatureRow {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl PartialEq<[i16; HALFKP_HIDDEN_SIZE]> for HalfKPFeatureRow {
+    #[inline(always)]
+    fn eq(&self, other: &[i16; HALFKP_HIDDEN_SIZE]) -> bool {
+        self.0 == *other
+    }
+}
+
+impl<'a> IntoIterator for &'a HalfKPFeatureRow {
+    type Item = &'a i16;
+    type IntoIter = std::slice::Iter<'a, i16>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut HalfKPFeatureRow {
+    type Item = &'a mut i16;
+    type IntoIter = std::slice::IterMut<'a, i16>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
 }
 
 impl Default for HalfKPAccumulator {
@@ -78,16 +154,399 @@ impl HalfKPAccumulator {
     }
 }
 
+/// Resolved HalfKP feature-weight indices for a single perspective's move delta.
+#[derive(Clone, Copy)]
+enum HalfKPFeatureDelta {
+    None,
+    Sub1Add1 {
+        sub0: usize,
+        add0: usize,
+    },
+    Sub2Add2 {
+        sub0: usize,
+        sub1: usize,
+        add0: usize,
+        add1: usize,
+    },
+    Sub2Add1 {
+        sub0: usize,
+        sub1: usize,
+        add0: usize,
+    },
+}
+
+/// Compact per-ply move delta descriptor recorded right after `pos.do_move(mv)` so
+/// HalfKP accumulator updates can be deferred until a node is actually evaluated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HalfKPDirtyMove {
+    /// Null move: board, hands, and kings are unchanged.
+    Null,
+    /// Drop move: removes one piece from `mover`'s hand at `hand_slot` and places it on `to`.
+    Drop {
+        mover: Color,
+        piece_type: PieceType,
+        to: Square,
+        hand_slot: u8,
+    },
+    /// Board move (optional promotion, optional capture).
+    /// When `orig_piece_type == PieceType::King`, perspective `mover` requires a full refresh,
+    /// while `mover.opposite()` can still update incrementally.
+    Board {
+        mover: Color,
+        from: Square,
+        to: Square,
+        orig_piece_type: PieceType,
+        placed_piece_type: PieceType,
+        captured: Option<Piece>,
+        hand_slot: u8,
+    },
+}
+
+impl HalfKPDirtyMove {
+    /// Captures the king-independent move delta from `pos_after` immediately after `do_move(mv)`.
+    #[inline(always)]
+    pub fn from_position_after(pos_after: &Position, mv: Move) -> Self {
+        let mover = pos_after.side_to_move.opposite();
+        if mv.is_drop() {
+            let piece_type = mv.drop_piece().expect("Drop move must have piece type");
+            let to = mv.to();
+            let h_idx = piece_type.hand_index().expect("Valid hand piece");
+            // Before the drop, hand count was `pos_after.hand + 1`; its removed slot is `(prev - 1).min(17)`.
+            let hand_slot = (pos_after.hand[mover.index()][h_idx] as usize).min(17) as u8;
+            HalfKPDirtyMove::Drop {
+                mover,
+                piece_type,
+                to,
+                hand_slot,
+            }
+        } else {
+            let from = mv.from().expect("Non-drop move must have from");
+            let to = mv.to();
+            let piece_after = pos_after.board[to.index()].expect("Moved piece at to_sq");
+            let placed_piece_type = piece_after.piece_type;
+            let orig_piece_type = if mv.is_promote() {
+                placed_piece_type.unpromote()
+            } else {
+                placed_piece_type
+            };
+            let captured = pos_after
+                .history
+                .last()
+                .expect("History must have record")
+                .captured;
+            let hand_slot = if let Some(cap) = captured {
+                let unpromoted_pt = cap.piece_type.unpromote();
+                if let Some(h_idx) = unpromoted_pt.hand_index() {
+                    (pos_after.hand[mover.index()][h_idx] as usize)
+                        .saturating_sub(1)
+                        .min(17) as u8
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            HalfKPDirtyMove::Board {
+                mover,
+                from,
+                to,
+                orig_piece_type,
+                placed_piece_type,
+                captured,
+                hand_slot,
+            }
+        }
+    }
+
+    /// Returns `true` iff this move moved `color`'s king (requiring a full refresh for `color`).
+    #[inline(always)]
+    pub fn moves_king(self, color: Color) -> bool {
+        matches!(
+            self,
+            HalfKPDirtyMove::Board {
+                mover,
+                orig_piece_type: PieceType::King,
+                ..
+            } if mover == color
+        )
+    }
+
+    /// Returns `true` iff this move moved either side's king.
+    #[inline(always)]
+    pub fn moves_any_king(self) -> bool {
+        matches!(
+            self,
+            HalfKPDirtyMove::Board {
+                orig_piece_type: PieceType::King,
+                ..
+            }
+        )
+    }
+}
+
+/// Ply-indexed lazy HalfKP accumulator stack with zero-copy null-move sharing and
+/// single-pass fused delta materialization.
+///
+/// Invariant: for every active ply `p`, `ply_slot[p] <= p`, with `ply_slot[p] == p` on real moves
+/// and `ply_slot[p] == ply_slot[p - 1]` on null moves.
+#[derive(Clone, Debug)]
+pub struct HalfKPAccumulatorStack {
+    slots: Vec<HalfKPAccumulator>,
+    dirty: Box<[HalfKPDirtyMove; HALFKP_ACC_STACK_LEN]>,
+    ply_slot: Box<[u8; HALFKP_ACC_STACK_LEN]>,
+}
+
+impl Default for HalfKPAccumulatorStack {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HalfKPAccumulatorStack {
+    pub fn new() -> Self {
+        HalfKPAccumulatorStack {
+            slots: vec![HalfKPAccumulator::empty(); HALFKP_ACC_STACK_LEN],
+            dirty: Box::new([HalfKPDirtyMove::Null; HALFKP_ACC_STACK_LEN]),
+            ply_slot: Box::new([0u8; HALFKP_ACC_STACK_LEN]),
+        }
+    }
+
+    /// Total heap bytes owned by the accumulator stack (for memory-budget accounting).
+    pub fn heap_bytes(&self) -> usize {
+        self.slots.capacity() * std::mem::size_of::<HalfKPAccumulator>()
+            + std::mem::size_of_val(&*self.dirty)
+            + std::mem::size_of_val(&*self.ply_slot)
+    }
+
+    /// Resets all slots and dirty descriptors to an uninitialized state.
+    pub fn clear(&mut self) {
+        for acc in &mut self.slots {
+            *acc = HalfKPAccumulator::empty();
+        }
+        self.dirty.fill(HalfKPDirtyMove::Null);
+        self.ply_slot.fill(0);
+    }
+
+    /// Initializes the root ply (`ply = 0`) via full accumulator computation for both perspectives.
+    pub fn init_root(&mut self, halfkp: &HalfKPEvaluator, pos: &Position) {
+        halfkp.compute_accumulator_full_into(pos, Color::Black, &mut self.slots[0].accumulation[0]);
+        halfkp.compute_accumulator_full_into(pos, Color::White, &mut self.slots[0].accumulation[1]);
+        self.slots[0].computed = [true, true];
+        self.dirty[0] = HalfKPDirtyMove::Null;
+        self.ply_slot[0] = 0;
+    }
+
+    /// Returns `true` iff the root ply (`ply = 0`) has been initialized for both perspectives.
+    #[inline(always)]
+    pub fn is_root_initialized(&self) -> bool {
+        self.slots[0].computed[0] && self.slots[0].computed[1]
+    }
+
+    /// Records a real move at `next_ply` without copying or updating the accumulator.
+    #[inline(always)]
+    pub fn push_move(&mut self, pos_after: &Position, mv: Move, next_ply: usize) {
+        if next_ply > 0 && next_ply < self.slots.len() {
+            self.ply_slot[next_ply] = next_ply as u8;
+            self.dirty[next_ply] = HalfKPDirtyMove::from_position_after(pos_after, mv);
+            self.slots[next_ply].computed = [false, false];
+        }
+    }
+
+    /// Records a null move at `next_ply` by sharing the parent ply's accumulator slot zero-copy.
+    #[inline(always)]
+    pub fn push_null_move(&mut self, next_ply: usize) {
+        if next_ply > 0 && next_ply < self.slots.len() {
+            self.ply_slot[next_ply] = self.ply_slot[next_ply - 1];
+            self.dirty[next_ply] = HalfKPDirtyMove::Null;
+        }
+    }
+
+    /// Returns the `[Black, White]` materialization flags for `ply`'s active accumulator slot.
+    #[inline]
+    pub fn is_computed(&self, ply: usize) -> [bool; 2] {
+        if ply < self.slots.len() {
+            self.slots[self.ply_slot[ply] as usize].computed
+        } else {
+            [false, false]
+        }
+    }
+
+    /// Returns the backing accumulator slot index currently assigned to `ply`,
+    /// or `None` if `ply` is out of bounds.
+    #[inline]
+    pub fn slot_index_for_ply(&self, ply: usize) -> Option<usize> {
+        self.ply_slot.get(ply).map(|&slot| slot as usize)
+    }
+
+    /// Materializes both perspectives for `ply` if needed and returns a reference to the
+    /// computed accumulator, or `None` if `ply` is out of bounds or root was never initialized.
+    #[inline(always)]
+    pub fn ensure_computed(
+        &mut self,
+        halfkp: &HalfKPEvaluator,
+        pos: &Position,
+        ply: usize,
+    ) -> Option<&HalfKPAccumulator> {
+        if ply >= self.slots.len() || !self.is_root_initialized() {
+            return None;
+        }
+        let target_slot = self.ply_slot[ply] as usize;
+        let computed = self.slots[target_slot].computed;
+        if !(computed[0] && computed[1]) {
+            self.materialize_slow(halfkp, pos, ply);
+        }
+        Some(&self.slots[target_slot])
+    }
+
+    /// Outlined slow path for lazy materialization to keep recursive search frames small.
+    #[inline(never)]
+    fn materialize_slow(&mut self, halfkp: &HalfKPEvaluator, pos: &Position, ply: usize) {
+        let target_slot = self.ply_slot[ply] as usize;
+
+        // Fast 1-ply path (most qsearch / leaf negamax evaluations): parent is already computed
+        // for both perspectives and `dirty[ply]` is a regular non-king move.
+        if ply > 0 && target_slot == ply {
+            let dirty = self.dirty[ply];
+            let prev_slot = self.ply_slot[ply - 1] as usize;
+            let prev_computed = self.slots[prev_slot].computed;
+            if prev_computed[0] && prev_computed[1] && !dirty.moves_any_king() {
+                debug_assert!(prev_slot < target_slot);
+                let (left, right) = self.slots.split_at_mut(target_slot);
+                let src = &left[prev_slot];
+                let dst = &mut right[0];
+                let b_k_offset =
+                    HalfKPEvaluator::get_king_sq(pos, Color::Black).index() * HALFKP_PIECE_SIZE;
+                let w_k_offset =
+                    HalfKPEvaluator::get_king_sq(pos, Color::White).index() * HALFKP_PIECE_SIZE;
+                halfkp.apply_dirty_move_perspective(
+                    &mut dst.accumulation[0],
+                    &src.accumulation[0],
+                    dirty,
+                    Color::Black,
+                    b_k_offset,
+                );
+                halfkp.apply_dirty_move_perspective(
+                    &mut dst.accumulation[1],
+                    &src.accumulation[1],
+                    dirty,
+                    Color::White,
+                    w_k_offset,
+                );
+                dst.computed = [true, true];
+                return;
+            }
+        }
+
+        for color in [Color::Black, Color::White] {
+            let c_idx = color.index();
+            if self.slots[target_slot].computed[c_idx] {
+                continue;
+            }
+
+            let mut anc_ply = ply;
+            let mut needs_full_refresh = false;
+            while anc_ply > 0 {
+                let slot = self.ply_slot[anc_ply] as usize;
+                if self.slots[slot].computed[c_idx] {
+                    break;
+                }
+                if self.dirty[anc_ply].moves_king(color) {
+                    needs_full_refresh = true;
+                    break;
+                }
+                anc_ply -= 1;
+            }
+
+            if needs_full_refresh {
+                self.refresh_perspective_and_backfill(halfkp, pos, color, anc_ply, ply);
+                continue;
+            }
+
+            // No king move for `color` occurred in `(anc_ply + 1)..=ply`, so `pos`'s king square
+            // for `color` is identical across every intermediate ply in the chain.
+            let k_offset = HalfKPEvaluator::get_king_sq(pos, color).index() * HALFKP_PIECE_SIZE;
+
+            for p in (anc_ply + 1)..=ply {
+                let dirty = self.dirty[p];
+                if matches!(dirty, HalfKPDirtyMove::Null) {
+                    continue;
+                }
+                let src_slot = self.ply_slot[p - 1] as usize;
+                let dst_slot = self.ply_slot[p] as usize;
+                debug_assert!(src_slot < dst_slot);
+                debug_assert!(self.slots[src_slot].computed[c_idx]);
+
+                let (left, right) = self.slots.split_at_mut(dst_slot);
+                let src_acc = &left[src_slot].accumulation[c_idx];
+                let dst_acc = &mut right[0].accumulation[c_idx];
+                halfkp.apply_dirty_move_perspective(dst_acc, src_acc, dirty, color, k_offset);
+                right[0].computed[c_idx] = true;
+            }
+        }
+    }
+
+    /// Refreshes `color` directly into `ply`'s slot and back-fills intermediate slots down to
+    /// `king_ply` via exact inverse fused deltas so sibling moves never repeat full refreshes.
+    #[inline(never)]
+    fn refresh_perspective_and_backfill(
+        &mut self,
+        halfkp: &HalfKPEvaluator,
+        pos: &Position,
+        color: Color,
+        king_ply: usize,
+        ply: usize,
+    ) {
+        let c_idx = color.index();
+        let target_slot = self.ply_slot[ply] as usize;
+        halfkp.compute_accumulator_full_into(
+            pos,
+            color,
+            &mut self.slots[target_slot].accumulation[c_idx],
+        );
+        self.slots[target_slot].computed[c_idx] = true;
+
+        if self.ply_slot[king_ply] as usize != target_slot {
+            let k_offset = HalfKPEvaluator::get_king_sq(pos, color).index() * HALFKP_PIECE_SIZE;
+            for p in ((king_ply + 1)..=ply).rev() {
+                let dirty = self.dirty[p];
+                if matches!(dirty, HalfKPDirtyMove::Null) {
+                    continue;
+                }
+                let src_slot = self.ply_slot[p - 1] as usize;
+                let dst_slot = self.ply_slot[p] as usize;
+                debug_assert!(src_slot < dst_slot);
+                debug_assert!(self.slots[dst_slot].computed[c_idx]);
+
+                let (left, right) = self.slots.split_at_mut(dst_slot);
+                let src_acc = &mut left[src_slot].accumulation[c_idx];
+                let dst_acc = &right[0].accumulation[c_idx];
+                halfkp
+                    .apply_dirty_move_perspective_inverse(src_acc, dst_acc, dirty, color, k_offset);
+                left[src_slot].computed[c_idx] = true;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn corrupt_slot_for_test(&mut self, ply: usize) {
+        let slot = self.ply_slot[ply] as usize;
+        self.slots[slot].accumulation[0][0] += 1;
+    }
+}
+
 /// 本格 HalfKP 評価ネットワーク (自玉81マス × 全駒特徴量 2,520 = 204,120次元)
 /// - 駒割り基底の二重加算を完全撤廃し、純粋なスカラー局面評価値を直接推論
 /// - 前活性 i32 による完全可逆な差分アキュムレータ更新
+/// - 出力重み・バイアス・各特徴量重み行を 32B 境界へ整列
 #[derive(Clone, Debug)]
+#[repr(C, align(32))]
 pub struct HalfKPEvaluator {
-    pub feature_weights: Vec<[i16; HALFKP_HIDDEN_SIZE]>,
-    pub feature_biases: [i16; HALFKP_HIDDEN_SIZE],
     pub output_weights: [i16; HALFKP_HIDDEN_SIZE * 2],
+    pub feature_biases: [i16; HALFKP_HIDDEN_SIZE],
+    pub feature_weights: Vec<HalfKPFeatureRow>,
     pub output_bias: i32,
 }
+const _: () = assert!(std::mem::align_of::<HalfKPEvaluator>() == 32);
 
 impl Default for HalfKPEvaluator {
     fn default() -> Self {
@@ -163,7 +622,7 @@ impl HalfKPEvaluator {
 
     /// 決定論的サンプリングによる初期化 (標準 NNUE 準拠: `feature_biases = 0`)
     pub fn new() -> Self {
-        let mut feature_weights = vec![[0i16; HALFKP_HIDDEN_SIZE]; HALFKP_INPUT_SIZE];
+        let mut feature_weights = vec![HalfKPFeatureRow::ZERO; HALFKP_INPUT_SIZE];
         let feature_biases = [0i16; HALFKP_HIDDEN_SIZE];
         let mut output_weights = [0i16; HALFKP_HIDDEN_SIZE * 2];
         for (i, w) in output_weights.iter_mut().enumerate() {
@@ -178,9 +637,9 @@ impl HalfKPEvaluator {
         }
 
         HalfKPEvaluator {
-            feature_weights,
-            feature_biases,
             output_weights,
+            feature_biases,
+            feature_weights,
             output_bias,
         }
     }
@@ -198,7 +657,7 @@ impl HalfKPEvaluator {
             for (w, &f) in q_row.iter_mut().zip(row.iter()) {
                 *w = Self::quantize_i16(f, HALFKP_FEATURE_SCALE);
             }
-            quantized_feats.push(q_row);
+            quantized_feats.push(HalfKPFeatureRow(q_row));
         }
 
         let mut quantized_biases = [0i16; HALFKP_HIDDEN_SIZE];
@@ -214,9 +673,9 @@ impl HalfKPEvaluator {
         let quantized_out_bias = Self::quantize_i32(output_bias, HALFKP_BIAS_SCALE);
 
         HalfKPEvaluator {
-            feature_weights: quantized_feats,
-            feature_biases: quantized_biases,
             output_weights: quantized_out,
+            feature_biases: quantized_biases,
+            feature_weights: quantized_feats,
             output_bias: quantized_out_bias,
         }
     }
@@ -228,8 +687,8 @@ impl HalfKPEvaluator {
             Color::Black => pos.king_sq[Color::Black.index()].unwrap_or(Square::from_index(0)),
             Color::White => {
                 let raw_sq = pos.king_sq[Color::White.index()].unwrap_or(Square::from_index(80));
-                let flipped_idx = (8 - raw_sq.file() as usize) * 9 + (8 - raw_sq.rank() as usize);
-                Square::from_index(flipped_idx)
+                // (8 - file) * 9 + (8 - rank) == 80 - (file * 9 + rank)
+                Square::from_index(80 - raw_sq.index())
             }
         }
     }
@@ -239,7 +698,7 @@ impl HalfKPEvaluator {
     pub fn piece_to_feature(sq: Square, piece: Piece, perspective: Color) -> usize {
         let mapped_sq = match perspective {
             Color::Black => sq.index(),
-            Color::White => (8 - sq.file() as usize) * 9 + (8 - sq.rank() as usize),
+            Color::White => 80 - sq.index(),
         };
         let color_offset = if piece.color == perspective { 0 } else { 14 };
         mapped_sq * 28 + piece.piece_type.index() + color_offset
@@ -299,40 +758,219 @@ impl HalfKPEvaluator {
         features
     }
 
+    /// Resolves a non-king-moving `dirty` move into concrete HalfKP feature indices for `color`.
     #[inline(always)]
-    fn add_weights(acc: &mut [i32; HALFKP_HIDDEN_SIZE], weights: &[i16; HALFKP_HIDDEN_SIZE]) {
-        for (a, &w) in acc.iter_mut().zip(weights.iter()) {
-            *a += w as i32;
+    fn resolve_dirty_move_features(
+        dirty: HalfKPDirtyMove,
+        color: Color,
+        k_offset: usize,
+    ) -> HalfKPFeatureDelta {
+        match dirty {
+            HalfKPDirtyMove::Null => HalfKPFeatureDelta::None,
+            HalfKPDirtyMove::Drop {
+                mover,
+                piece_type,
+                to,
+                hand_slot,
+            } => HalfKPFeatureDelta::Sub1Add1 {
+                sub0: k_offset
+                    + Self::hand_to_feature(piece_type, hand_slot as usize, mover == color),
+                add0: k_offset + Self::piece_to_feature(to, Piece::new(piece_type, mover), color),
+            },
+            HalfKPDirtyMove::Board {
+                mover,
+                from,
+                to,
+                orig_piece_type,
+                placed_piece_type,
+                captured,
+                hand_slot,
+            } => {
+                let sub0 = k_offset
+                    + Self::piece_to_feature(from, Piece::new(orig_piece_type, mover), color);
+                let add0 = k_offset
+                    + Self::piece_to_feature(to, Piece::new(placed_piece_type, mover), color);
+                if let Some(cap) = captured {
+                    let sub1 = k_offset + Self::piece_to_feature(to, cap, color);
+                    let unpromoted_pt = cap.piece_type.unpromote();
+                    if unpromoted_pt.hand_index().is_some() {
+                        let add1 = k_offset
+                            + Self::hand_to_feature(
+                                unpromoted_pt,
+                                hand_slot as usize,
+                                mover == color,
+                            );
+                        HalfKPFeatureDelta::Sub2Add2 {
+                            sub0,
+                            sub1,
+                            add0,
+                            add1,
+                        }
+                    } else {
+                        HalfKPFeatureDelta::Sub2Add1 { sub0, sub1, add0 }
+                    }
+                } else {
+                    HalfKPFeatureDelta::Sub1Add1 { sub0, add0 }
+                }
+            }
         }
     }
 
-    #[inline(always)]
-    fn sub_weights(acc: &mut [i32; HALFKP_HIDDEN_SIZE], weights: &[i16; HALFKP_HIDDEN_SIZE]) {
-        for (a, &w) in acc.iter_mut().zip(weights.iter()) {
-            *a -= w as i32;
+    /// Applies a non-king-moving `dirty` move delta for `color` in a single fused pass
+    /// reading from `src` and writing directly into `dst`.
+    #[inline]
+    fn apply_dirty_move_perspective(
+        &self,
+        dst: &mut [i32; HALFKP_HIDDEN_SIZE],
+        src: &[i32; HALFKP_HIDDEN_SIZE],
+        dirty: HalfKPDirtyMove,
+        color: Color,
+        k_offset: usize,
+    ) {
+        match Self::resolve_dirty_move_features(dirty, color, k_offset) {
+            HalfKPFeatureDelta::None => *dst = *src,
+            HalfKPFeatureDelta::Sub1Add1 { sub0, add0 } => halfkp_simd::fused_sub1_add1(
+                dst,
+                src,
+                &self.feature_weights[sub0],
+                &self.feature_weights[add0],
+            ),
+            HalfKPFeatureDelta::Sub2Add2 {
+                sub0,
+                sub1,
+                add0,
+                add1,
+            } => halfkp_simd::fused_sub2_add2(
+                dst,
+                src,
+                &self.feature_weights[sub0],
+                &self.feature_weights[sub1],
+                &self.feature_weights[add0],
+                &self.feature_weights[add1],
+            ),
+            HalfKPFeatureDelta::Sub2Add1 { sub0, sub1, add0 } => halfkp_simd::fused_sub2_add1(
+                dst,
+                src,
+                &self.feature_weights[sub0],
+                &self.feature_weights[sub1],
+                &self.feature_weights[add0],
+            ),
         }
     }
 
-    /// 指定視点のアキュムレータをゼロから全加算計算 (前活性 i32)
-    pub fn compute_accumulator_full(
+    /// Exact inverse of [`Self::apply_dirty_move_perspective`]: computes `dst_before` from
+    /// `src_after` in one fused pass (valid because `i32` accumulation is strictly linear/reversible).
+    #[inline]
+    fn apply_dirty_move_perspective_inverse(
+        &self,
+        dst_before: &mut [i32; HALFKP_HIDDEN_SIZE],
+        src_after: &[i32; HALFKP_HIDDEN_SIZE],
+        dirty: HalfKPDirtyMove,
+        color: Color,
+        k_offset: usize,
+    ) {
+        match Self::resolve_dirty_move_features(dirty, color, k_offset) {
+            HalfKPFeatureDelta::None => *dst_before = *src_after,
+            HalfKPFeatureDelta::Sub1Add1 { sub0, add0 } => halfkp_simd::fused_sub1_add1(
+                dst_before,
+                src_after,
+                &self.feature_weights[add0],
+                &self.feature_weights[sub0],
+            ),
+            HalfKPFeatureDelta::Sub2Add2 {
+                sub0,
+                sub1,
+                add0,
+                add1,
+            } => halfkp_simd::fused_sub2_add2(
+                dst_before,
+                src_after,
+                &self.feature_weights[add0],
+                &self.feature_weights[add1],
+                &self.feature_weights[sub0],
+                &self.feature_weights[sub1],
+            ),
+            HalfKPFeatureDelta::Sub2Add1 { sub0, sub1, add0 } => halfkp_simd::fused_sub1_add2(
+                dst_before,
+                src_after,
+                &self.feature_weights[add0],
+                &self.feature_weights[sub0],
+                &self.feature_weights[sub1],
+            ),
+        }
+    }
+
+    #[inline]
+    fn apply_dirty_move_perspective_in_place(
+        &self,
+        acc: &mut [i32; HALFKP_HIDDEN_SIZE],
+        dirty: HalfKPDirtyMove,
+        color: Color,
+        k_offset: usize,
+    ) {
+        match Self::resolve_dirty_move_features(dirty, color, k_offset) {
+            HalfKPFeatureDelta::None => {}
+            HalfKPFeatureDelta::Sub1Add1 { sub0, add0 } => halfkp_simd::fused_sub1_add1_in_place(
+                acc,
+                &self.feature_weights[sub0],
+                &self.feature_weights[add0],
+            ),
+            HalfKPFeatureDelta::Sub2Add2 {
+                sub0,
+                sub1,
+                add0,
+                add1,
+            } => halfkp_simd::fused_sub2_add2_in_place(
+                acc,
+                &self.feature_weights[sub0],
+                &self.feature_weights[sub1],
+                &self.feature_weights[add0],
+                &self.feature_weights[add1],
+            ),
+            HalfKPFeatureDelta::Sub2Add1 { sub0, sub1, add0 } => {
+                halfkp_simd::fused_sub2_add1_in_place(
+                    acc,
+                    &self.feature_weights[sub0],
+                    &self.feature_weights[sub1],
+                    &self.feature_weights[add0],
+                )
+            }
+        }
+    }
+
+    /// 指定視点のアキュムレータをゼロから全加算計算して `dst` へ直接書き込む (512B スタックコピーゼロ)
+    pub fn compute_accumulator_full_into(
         &self,
         pos: &Position,
         color: Color,
-    ) -> [i32; HALFKP_HIDDEN_SIZE] {
-        let mut acc = self.feature_biases.map(|b| b as i32);
+        dst: &mut [i32; HALFKP_HIDDEN_SIZE],
+    ) {
+        halfkp_simd::init_from_biases(dst, &self.feature_biases);
 
         let king_sq = Self::get_king_sq(pos, color);
         let k_offset = king_sq.index() * HALFKP_PIECE_SIZE;
+
+        // Batch active feature rows (standard Shogi has <= 40 pieces, so one register-blocked
+        // SIMD pass handles every legal position; malformed >64-feature inputs flush cleanly).
+        let mut batch: [&[i16; HALFKP_HIDDEN_SIZE]; 64] = [&self.feature_biases; 64];
+        let mut batch_len = 0usize;
+        let mut push_feature = |feat_idx: usize| {
+            if feat_idx < HALFKP_INPUT_SIZE {
+                batch[batch_len] = &self.feature_weights[feat_idx];
+                batch_len += 1;
+                if batch_len == batch.len() {
+                    halfkp_simd::add_weights_batch(dst, &batch);
+                    batch_len = 0;
+                }
+            }
+        };
 
         // 盤上駒
         for sq_idx in 0..81 {
             if let Some(piece) = pos.board[sq_idx] {
                 let sq = Square::from_index(sq_idx);
                 let p_feat = Self::piece_to_feature(sq, piece, color);
-                let feat_idx = k_offset + p_feat;
-                if feat_idx < HALFKP_INPUT_SIZE {
-                    Self::add_weights(&mut acc, &self.feature_weights[feat_idx]);
-                }
+                push_feature(k_offset + p_feat);
             }
         }
 
@@ -343,133 +981,61 @@ impl HalfKPEvaluator {
                     let count = pos.hand[c.index()][h_idx] as usize;
                     for k in 0..count.min(18) {
                         let h_feat = Self::hand_to_feature(pt, k, is_self);
-                        let feat_idx = k_offset + h_feat;
-                        if feat_idx < HALFKP_INPUT_SIZE {
-                            Self::add_weights(&mut acc, &self.feature_weights[feat_idx]);
-                        }
+                        push_feature(k_offset + h_feat);
                     }
                 }
             }
         }
 
+        if batch_len > 0 {
+            halfkp_simd::add_weights_batch(dst, &batch[..batch_len]);
+        }
+    }
+
+    /// 指定視点のアキュムレータをゼロから全加算計算 (前活性 i32)
+    pub fn compute_accumulator_full(
+        &self,
+        pos: &Position,
+        color: Color,
+    ) -> [i32; HALFKP_HIDDEN_SIZE] {
+        let mut acc = [0i32; HALFKP_HIDDEN_SIZE];
+        self.compute_accumulator_full_into(pos, color, &mut acc);
         acc
     }
 
     /// 盤面から先手・後手両視点のアキュムレータを全再計算
     pub fn compute_accumulators_full(&self, pos: &Position) -> HalfKPAccumulator {
-        HalfKPAccumulator {
-            accumulation: [
-                self.compute_accumulator_full(pos, Color::Black),
-                self.compute_accumulator_full(pos, Color::White),
-            ],
+        let mut acc = HalfKPAccumulator {
+            accumulation: [[0i32; HALFKP_HIDDEN_SIZE]; 2],
             computed: [true, true],
-        }
+        };
+        self.compute_accumulator_full_into(pos, Color::Black, &mut acc.accumulation[0]);
+        self.compute_accumulator_full_into(pos, Color::White, &mut acc.accumulation[1]);
+        acc
     }
 
-    /// do_move 後におけるアキュムレータの高速差分更新 (Position クローン完全ゼロ)
+    /// do_move 後におけるアキュムレータの高速差分更新 (Position クローン完全ゼロ・1パス融合更新)
     pub fn update_accumulator_after_move(
         &self,
         acc: &mut HalfKPAccumulator,
         pos_after: &Position,
         mv: Move,
     ) {
-        let us = pos_after.side_to_move.opposite();
-        let last_rec = pos_after.history.last().expect("History must have record");
-        let captured = last_rec.captured;
-
+        let dirty = HalfKPDirtyMove::from_position_after(pos_after, mv);
         for color in [Color::Black, Color::White] {
             let c_idx = color.index();
-            let k_curr = Self::get_king_sq(pos_after, color);
-
-            // 当該視点の玉が動いた場合 (直前の手が当該視点の玉の移動)
-            if mv.from().is_some()
-                && mv.drop_piece().is_none()
-                && let Some(piece) = pos_after.board[mv.to().index()]
-                && piece.piece_type == PieceType::King
-                && color == us
-            {
-                acc.accumulation[c_idx] = self.compute_accumulator_full(pos_after, color);
+            if dirty.moves_king(color) {
+                self.compute_accumulator_full_into(pos_after, color, &mut acc.accumulation[c_idx]);
                 acc.computed[c_idx] = true;
                 continue;
             }
-
-            let k_offset = k_curr.index() * HALFKP_PIECE_SIZE;
-
-            if mv.is_drop() {
-                let drop_pt = mv.drop_piece().expect("Drop move must have piece type");
-                let to_sq = mv.to();
-                let placed_piece = Piece::new(drop_pt, us);
-
-                // 1. 持ち駒から1枚減算 (使用前の手駒枚数は、現在の枚数 + 1)
-                let h_idx = drop_pt.hand_index().expect("Valid hand piece");
-                let prev_count = pos_after.hand[us.index()][h_idx] as usize + 1;
-                let is_self = us == color;
-                let count_slot = (prev_count - 1).min(17);
-                let h_feat = Self::hand_to_feature(drop_pt, count_slot, is_self);
-                let feat_idx = k_offset + h_feat;
-                Self::sub_weights(
-                    &mut acc.accumulation[c_idx],
-                    &self.feature_weights[feat_idx],
-                );
-
-                // 2. 盤上に打たれた駒を加算
-                let p_feat = Self::piece_to_feature(to_sq, placed_piece, color);
-                let feat_idx = k_offset + p_feat;
-                Self::add_weights(
-                    &mut acc.accumulation[c_idx],
-                    &self.feature_weights[feat_idx],
-                );
-            } else {
-                let from_sq = mv.from().expect("Non-drop move must have from");
-                let to_sq = mv.to();
-                let piece_after = pos_after.board[to_sq.index()].expect("Moved piece at to_sq");
-
-                // 移動前の元駒
-                let orig_pt = if mv.is_promote() {
-                    piece_after.piece_type.unpromote()
-                } else {
-                    piece_after.piece_type
-                };
-                let moved_piece = Piece::new(orig_pt, us);
-
-                // 1. 移動元マス駒の減算
-                let p_from_feat = Self::piece_to_feature(from_sq, moved_piece, color);
-                let feat_from = k_offset + p_from_feat;
-                Self::sub_weights(
-                    &mut acc.accumulation[c_idx],
-                    &self.feature_weights[feat_from],
-                );
-
-                // 2. 捕獲駒があれば盤上から減算し、手駒へ加算
-                if let Some(cap) = captured {
-                    let p_cap_feat = Self::piece_to_feature(to_sq, cap, color);
-                    let feat_cap = k_offset + p_cap_feat;
-                    Self::sub_weights(
-                        &mut acc.accumulation[c_idx],
-                        &self.feature_weights[feat_cap],
-                    );
-
-                    // 捕獲駒は手駒へ加算 (直前の手の前の手駒枚数は、現在の手駒枚数 - 1)
-                    let unpromoted_pt = cap.piece_type.unpromote();
-                    let h_idx = unpromoted_pt.hand_index().expect("Valid hand piece");
-                    let prev_hand_count = (pos_after.hand[us.index()][h_idx] as usize)
-                        .saturating_sub(1)
-                        .min(17);
-                    let is_self = us == color;
-                    let h_feat = Self::hand_to_feature(unpromoted_pt, prev_hand_count, is_self);
-                    let feat_hand = k_offset + h_feat;
-                    Self::add_weights(
-                        &mut acc.accumulation[c_idx],
-                        &self.feature_weights[feat_hand],
-                    );
-                }
-
-                // 3. 移動先マス駒の加算
-                let p_to_feat = Self::piece_to_feature(to_sq, piece_after, color);
-                let feat_to = k_offset + p_to_feat;
-                Self::add_weights(&mut acc.accumulation[c_idx], &self.feature_weights[feat_to]);
-            }
-
+            let k_offset = Self::get_king_sq(pos_after, color).index() * HALFKP_PIECE_SIZE;
+            self.apply_dirty_move_perspective_in_place(
+                &mut acc.accumulation[c_idx],
+                dirty,
+                color,
+                k_offset,
+            );
             acc.computed[c_idx] = true;
         }
     }
@@ -480,24 +1046,12 @@ impl HalfKPEvaluator {
             Color::Black => (&acc.accumulation[0], &acc.accumulation[1]),
             Color::White => (&acc.accumulation[1], &acc.accumulation[0]),
         };
-
-        let mut output = self.output_bias as i64;
-        for i in 0..HALFKP_HIDDEN_SIZE {
-            let m_val = mover_acc[i].clamp(0, HALFKP_ACTIVATION_MAX) as i64;
-            let o_val = opp_acc[i].clamp(0, HALFKP_ACTIVATION_MAX) as i64;
-            output += m_val * (self.output_weights[i] as i64);
-            output += o_val * (self.output_weights[HALFKP_HIDDEN_SIZE + i] as i64);
-        }
-
-        // Symmetric round-to-nearest keeps the final integer score within 0.5 cp of
-        // the fixed-point value (Rust's signed division otherwise truncates to zero).
-        let rounded_cp = if output >= 0 {
-            (output + HALFKP_OUTPUT_DIVISOR / 2) / HALFKP_OUTPUT_DIVISOR
-        } else {
-            -((-output + HALFKP_OUTPUT_DIVISOR / 2) / HALFKP_OUTPUT_DIVISOR)
-        };
-        let raw_cp = rounded_cp as i32;
-        raw_cp.clamp(-MAX_EVAL_CP, MAX_EVAL_CP)
+        halfkp_simd::evaluate_output_layer(
+            mover_acc,
+            opp_acc,
+            &self.output_weights,
+            self.output_bias,
+        )
     }
 
     /// 局面からの即時評価 (全再計算経由)
@@ -612,7 +1166,7 @@ impl HalfKPEvaluator {
             for (dst, &chunk) in row.iter_mut().zip(chunks) {
                 *dst = i16::from_le_bytes(chunk);
             }
-            feature_weights.push(row);
+            feature_weights.push(HalfKPFeatureRow(row));
         }
 
         reader

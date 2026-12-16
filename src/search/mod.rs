@@ -1,3 +1,4 @@
+pub mod aspiration;
 pub mod dfpn;
 pub mod engine;
 pub mod lmr;
@@ -10,7 +11,7 @@ pub mod tt;
 
 pub use dfpn::DfpnSolver;
 pub use engine::{SearchEngine, SearchEvent, SearchInfo, SearchOutcome};
-pub use ordering::MoveOrderer;
+pub use ordering::{MoveOrderer, MovePicker, PlyMoveScratch};
 pub use see::SEE;
 pub use time_mgr::{TimeControl, TimeManager};
 pub use tt::{GENERATION_MASK, NONE_EVAL, NodeType, TTEntry, TranspositionTable};

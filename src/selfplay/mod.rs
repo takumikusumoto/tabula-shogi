@@ -22,100 +22,27 @@ pub use relabel::{
     compute_relabel_min_accept_depth, relabel_deep, relabel_deep_with_config,
 };
 
-/// CLI引数をパースして自己対局を実行
-pub fn run_cli(args: &[String]) {
-    let mut config = SelfPlayConfig::default();
-    let mut i = 0;
-
-    while i < args.len() {
-        match args[i].as_str() {
-            "--games" | "-g" => {
-                if i + 1 < args.len() {
-                    config.num_games = args[i + 1].parse().unwrap_or(config.num_games);
-                    i += 1;
-                }
-            }
-            "--threads" | "-t" => {
-                if i + 1 < args.len() {
-                    config.threads = args[i + 1].parse().unwrap_or(config.threads);
-                    i += 1;
-                }
-            }
-            "--depth" | "-d" => {
-                if i + 1 < args.len() {
-                    config.depth = args[i + 1].parse().unwrap_or(config.depth);
-                    i += 1;
-                }
-            }
-            "--random-opening" | "-r" => {
-                if i + 1 < args.len() {
-                    config.random_opening_plies =
-                        args[i + 1].parse().unwrap_or(config.random_opening_plies);
-                    i += 1;
-                }
-            }
-            "--max-plies" | "-m" => {
-                if i + 1 < args.len() {
-                    config.max_plies = args[i + 1].parse().unwrap_or(config.max_plies);
-                    i += 1;
-                }
-            }
-            "--csa" => {
-                if i + 1 < args.len() {
-                    config.csa_output = Some(args[i + 1].clone());
-                    i += 1;
-                }
-            }
-            "--data" => {
-                if i + 1 < args.len() {
-                    config.data_output = Some(args[i + 1].clone());
-                    i += 1;
-                }
-            }
-            "--tt-size" => {
-                if i + 1 < args.len() {
-                    config.tt_size_mb = args[i + 1].parse().unwrap_or(config.tt_size_mb);
-                    i += 1;
-                }
-            }
-            "--seed" => {
-                if i + 1 < args.len() {
-                    config.seed = args[i + 1].parse().unwrap_or(config.seed);
-                    i += 1;
-                }
-            }
-            "--use-book" => {
-                config.use_book = true;
-            }
-            "--no-book" => {
-                config.use_book = false;
-            }
-            "--help" | "-h" => {
-                print_help();
-                return;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    if let Err(e) = SelfPlayManager::run(config) {
-        eprintln!("[Fatal Error] {e}");
-        std::process::exit(1);
-    }
+/// Parsed CLI action for `tabula-shogi selfplay`.
+#[derive(Clone, Debug)]
+pub enum SelfPlayCliAction {
+    Help,
+    Run(Box<SelfPlayConfig>),
 }
 
-fn print_help() {
-    println!(
-        r#"TabulaShogi Self-Play Generator
+/// Help message for `tabula-shogi selfplay`.
+pub fn selfplay_help_text() -> &'static str {
+    r#"TabulaShogi Self-Play Generator
 USAGE:
     tabula-shogi selfplay [OPTIONS]
 
 OPTIONS:
     -g, --games <N>           Number of games to generate [default: 10]
     -t, --threads <T>         Number of parallel worker threads [default: 1]
-    -d, --depth <D>           Search depth per move [default: 3]
-    -r, --random-opening <K>  Number of initial plies to choose randomly [default: 8]
+    -d, --depth <D>           Search depth for fixed-depth moves and opening temperature sampling [default: 3]
+        --nodes <N>           Fixed node budget per post-opening deterministic move (ply > temperature_plies);
+                              opening temperature-sampling plies remain on shallow fixed-depth (--depth)
+                              to avoid biasing root move sampling [default: off]
+    -r, --random-opening <K>  Number of initial plies to skip when exporting training dataset [default: 8]
     -m, --max-plies <M>       Maximum plies per game before declared draw [default: 320]
         --csa <PATH>          Path to append generated CSA game records [default: none]
         --data <PATH>         Path to append training dataset (TSV) [default: none]
@@ -125,5 +52,133 @@ OPTIONS:
         --no-book             Explicitly disable built-in opening book
     -h, --help                Print this help message
 "#
-    );
+}
+
+pub(crate) fn split_cli_flag(arg: &str) -> (&str, Option<&str>) {
+    if arg.starts_with("--")
+        && let Some((flag, inline_val)) = arg.split_once('=')
+    {
+        return (flag, Some(inline_val));
+    }
+    (arg, None)
+}
+
+pub(crate) fn next_cli_arg<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+    inline_val: Option<&'a str>,
+) -> Result<&'a str, String> {
+    let raw = match inline_val {
+        Some(v) => v,
+        None => {
+            if *idx + 1 >= args.len() {
+                return Err(format!("Missing value for '{flag}'"));
+            }
+            *idx += 1;
+            args[*idx].as_str()
+        }
+    };
+    if raw.is_empty() {
+        return Err(format!("Missing value for '{flag}'"));
+    }
+    Ok(raw)
+}
+
+pub(crate) fn parse_cli_arg<T: std::str::FromStr>(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    inline_val: Option<&str>,
+) -> Result<T, String> {
+    let raw = next_cli_arg(args, idx, flag, inline_val)?;
+    raw.parse::<T>()
+        .map_err(|_| format!("Invalid value for '{flag}': '{raw}'"))
+}
+
+/// Strictly parses and validates `tabula-shogi selfplay` CLI arguments without warning fallbacks.
+pub fn parse_selfplay_cli_args(args: &[String]) -> Result<SelfPlayCliAction, String> {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(SelfPlayCliAction::Help);
+    }
+
+    let mut config = SelfPlayConfig::default();
+    let mut i = 0usize;
+
+    while i < args.len() {
+        let (flag, inline_val) = split_cli_flag(args[i].as_str());
+        match flag {
+            "--games" | "-g" => {
+                config.num_games = parse_cli_arg(args, &mut i, flag, inline_val)?;
+            }
+            "--threads" | "-t" => {
+                config.threads = parse_cli_arg(args, &mut i, flag, inline_val)?;
+            }
+            "--depth" | "-d" => {
+                config.depth = parse_cli_arg(args, &mut i, flag, inline_val)?;
+            }
+            "--nodes" => {
+                config.nodes = Some(parse_cli_arg(args, &mut i, flag, inline_val)?);
+            }
+            "--random-opening" | "-r" => {
+                config.random_opening_plies = parse_cli_arg(args, &mut i, flag, inline_val)?;
+            }
+            "--max-plies" | "-m" => {
+                config.max_plies = parse_cli_arg(args, &mut i, flag, inline_val)?;
+            }
+            "--csa" => {
+                config.csa_output = Some(next_cli_arg(args, &mut i, flag, inline_val)?.to_string());
+            }
+            "--data" => {
+                config.data_output =
+                    Some(next_cli_arg(args, &mut i, flag, inline_val)?.to_string());
+            }
+            "--tt-size" => {
+                config.tt_size_mb = parse_cli_arg(args, &mut i, flag, inline_val)?;
+            }
+            "--seed" => {
+                config.seed = parse_cli_arg(args, &mut i, flag, inline_val)?;
+            }
+            "--use-book" => {
+                if inline_val.is_some() {
+                    return Err(format!("Flag '{flag}' does not take a value"));
+                }
+                config.use_book = true;
+            }
+            "--no-book" => {
+                if inline_val.is_some() {
+                    return Err(format!("Flag '{flag}' does not take a value"));
+                }
+                config.use_book = false;
+            }
+            other => {
+                return Err(format!(
+                    "Unknown argument: '{other}'. Run 'tabula-shogi selfplay --help' for usage."
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    config.validate()?;
+    Ok(SelfPlayCliAction::Run(Box::new(config)))
+}
+
+/// CLI引数をパースして自己対局を実行
+pub fn run_cli(args: &[String]) {
+    match parse_selfplay_cli_args(args) {
+        Ok(SelfPlayCliAction::Help) => {
+            print!("{}", selfplay_help_text());
+        }
+        Ok(SelfPlayCliAction::Run(config)) => {
+            if let Err(e) = SelfPlayManager::run(*config) {
+                eprintln!("[Fatal Error] {e}");
+                std::process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    }
 }

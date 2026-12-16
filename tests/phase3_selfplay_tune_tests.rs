@@ -172,6 +172,7 @@ fn test_selfplay_single_game_simulation() {
         num_games: 1,
         threads: 1,
         depth: 1, // 高速テストのため深さ1
+        nodes: None,
         random_opening_plies: 2,
         max_plies: 8, // 最大8手で終了
         resign_threshold: -3000,
@@ -206,6 +207,7 @@ fn test_selfplay_manager_small_batch() {
         num_games: 2,
         threads: 2,
         depth: 1,
+        nodes: None,
         random_opening_plies: 2,
         max_plies: 6,
         resign_threshold: -3000,
@@ -378,4 +380,265 @@ fn test_selfplay_config_use_book_default() {
         !default_cfg.use_book,
         "SelfPlayConfig::default() must have use_book = false for Tabula Rasa"
     );
+    assert_eq!(
+        default_cfg.nodes, None,
+        "SelfPlayConfig::default() must default nodes to None to preserve fixed-depth behavior"
+    );
+}
+
+#[test]
+fn test_selfplay_fixed_nodes_preserves_opening_sampling_and_bounds_post_opening() {
+    let seed = 0xCAFE_BABE_1234_5678u64;
+
+    // 1. Zero node limit must fail closed in SelfPlayManager::run (even when num_games == 0).
+    let zero_cfg = SelfPlayConfig {
+        num_games: 0,
+        nodes: Some(0),
+        ..Default::default()
+    };
+    let err = SelfPlayManager::run(zero_cfg)
+        .expect_err("nodes = Some(0) must fail closed in SelfPlayManager::run");
+    assert!(err.contains("--nodes"), "unexpected error message: {err}");
+
+    // 2. Opening temperature-sampling plies (ply <= temperature_plies) must remain identical
+    //    to fixed-depth mode (depth = 1), while post-opening plies (ply > temperature_plies)
+    //    use iterative deepening bounded by nodes (overriding a lower engine.max_nodes cap).
+    let fixed_depth_cfg = SelfPlayConfig {
+        depth: 1,
+        nodes: None,
+        temperature_plies: 4,
+        random_opening_plies: 2,
+        max_plies: 6,
+        tt_size_mb: 4,
+        seed,
+        use_book: false,
+        ..Default::default()
+    };
+    let fixed_nodes_cfg = SelfPlayConfig {
+        nodes: Some(1_200),
+        ..fixed_depth_cfg.clone()
+    };
+
+    let mut depth_engine = tabula_shogi::search::SearchEngine::new(4).with_use_book(false);
+    let mut depth_rng = SimpleRng::new(seed);
+    let depth_game = GameRunner::play_game(1, &fixed_depth_cfg, &mut depth_engine, &mut depth_rng);
+
+    let mut nodes_engine = tabula_shogi::search::SearchEngine::new(4).with_use_book(false);
+    let mut nodes_rng = SimpleRng::new(seed);
+    let nodes_game = GameRunner::play_game(1, &fixed_nodes_cfg, &mut nodes_engine, &mut nodes_rng);
+
+    assert_eq!(depth_game.total_plies, 6);
+    assert_eq!(nodes_game.total_plies, 6);
+
+    // Opening temperature plies (1..=4) must produce identical moves and scores.
+    for ply_idx in 0..4 {
+        assert_eq!(
+            nodes_game.plies[ply_idx].sfen,
+            depth_game.plies[ply_idx].sfen,
+            "opening ply {} SFEN diverged under fixed-nodes mode",
+            ply_idx + 1
+        );
+        assert_eq!(
+            nodes_game.plies[ply_idx].mv,
+            depth_game.plies[ply_idx].mv,
+            "opening ply {} move diverged under fixed-nodes mode",
+            ply_idx + 1
+        );
+        assert_eq!(
+            nodes_game.plies[ply_idx].score,
+            depth_game.plies[ply_idx].score,
+            "opening ply {} score diverged under fixed-nodes mode",
+            ply_idx + 1
+        );
+    }
+
+    // Final move (ply 6 > temperature_plies=4) ran iterative deepening bounded by 1_200 nodes
+    // (exceeding depth-1 fixed-depth node count while never exceeding the 1_200 budget).
+    assert!(
+        nodes_engine.nodes() > depth_engine.nodes() && nodes_engine.nodes() <= 1_200,
+        "post-opening fixed-nodes search must exceed depth-1 nodes ({}) and stay <= 1200, got {}",
+        depth_engine.nodes(),
+        nodes_engine.nodes()
+    );
+    assert_eq!(
+        nodes_engine.max_nodes, None,
+        "play_game must restore caller engine.max_nodes"
+    );
+
+    // Also verify post-opening fixed-nodes overrides an explicit lower engine.max_nodes cap.
+    nodes_engine.clear();
+    nodes_engine.max_nodes = Some(40);
+    let override_cfg = SelfPlayConfig {
+        depth: 1,
+        nodes: Some(600),
+        temperature_plies: 0,
+        random_opening_plies: 0,
+        max_plies: 2,
+        tt_size_mb: 4,
+        seed,
+        use_book: false,
+        ..Default::default()
+    };
+    let mut override_rng = SimpleRng::new(seed);
+    let override_game =
+        GameRunner::play_game(2, &override_cfg, &mut nodes_engine, &mut override_rng);
+    assert_eq!(override_game.total_plies, 2);
+    assert_eq!(nodes_engine.max_nodes, Some(40));
+    assert!(
+        nodes_engine.nodes() > 40 && nodes_engine.nodes() <= 600,
+        "fixed-nodes post-opening search must override lower engine.max_nodes (40) and stay <= 600, got {}",
+        nodes_engine.nodes()
+    );
+}
+
+#[test]
+fn test_selfplay_cli_parses_defaults_and_nodes_and_help_documents_opening_behavior() {
+    use tabula_shogi::selfplay::{SelfPlayCliAction, parse_selfplay_cli_args, selfplay_help_text};
+
+    let help = selfplay_help_text();
+    assert!(help.contains("--nodes"), "help must document --nodes");
+    assert!(
+        help.contains("temperature") && help.contains("--depth"),
+        "help must clearly document that opening temperature-sampling plies remain on --depth"
+    );
+
+    let SelfPlayCliAction::Run(default_cfg) =
+        parse_selfplay_cli_args(&[]).expect("empty args must parse to defaults")
+    else {
+        panic!("expected Run action");
+    };
+    assert_eq!(default_cfg.nodes, None);
+    assert_eq!(default_cfg.depth, 3);
+    assert!(!default_cfg.use_book);
+
+    let to_args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+    let SelfPlayCliAction::Run(space_cfg) =
+        parse_selfplay_cli_args(&to_args(&["--nodes", "5000", "--depth", "2", "-g", "4"]))
+            .expect("space-separated --nodes must parse")
+    else {
+        panic!("expected Run action");
+    };
+    assert_eq!(space_cfg.nodes, Some(5_000));
+    assert_eq!(space_cfg.depth, 2);
+    assert_eq!(space_cfg.num_games, 4);
+
+    let SelfPlayCliAction::Run(inline_cfg) =
+        parse_selfplay_cli_args(&to_args(&["--nodes=7500", "--depth=1"]))
+            .expect("inline --nodes=N must parse")
+    else {
+        panic!("expected Run action");
+    };
+    assert_eq!(inline_cfg.nodes, Some(7_500));
+    assert_eq!(inline_cfg.depth, 1);
+
+    assert!(matches!(
+        parse_selfplay_cli_args(&to_args(&["--help"])).unwrap(),
+        SelfPlayCliAction::Help
+    ));
+}
+
+#[test]
+fn test_selfplay_cli_binary_fails_closed_and_runs_fixed_nodes_end_to_end() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_tabula-shogi");
+    let invalid_cases: &[(&str, &[&str])] = &[
+        ("nodes zero", &["--nodes", "0"]),
+        ("nodes inline zero", &["--nodes=0"]),
+        ("nodes negative", &["--nodes", "-5"]),
+        ("nodes non-numeric", &["--nodes", "abc"]),
+        ("nodes empty space", &["--nodes", ""]),
+        ("nodes empty inline", &["--nodes="]),
+        ("nodes missing value", &["--nodes"]),
+        ("depth zero", &["--depth", "0"]),
+        ("threads zero", &["--threads", "0"]),
+        ("max-plies zero", &["--max-plies", "0"]),
+        ("tt-size zero", &["--tt-size", "0"]),
+        ("csa empty", &["--csa", ""]),
+        ("data empty inline", &["--data="]),
+        ("unknown flag", &["--does-not-exist", "1"]),
+        ("bool flag with value", &["--use-book=true"]),
+    ];
+
+    for (label, extra_args) in invalid_cases {
+        let output = Command::new(bin)
+            .arg("selfplay")
+            .args(*extra_args)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn binary for case '{label}': {e}"));
+        assert!(
+            !output.status.success(),
+            "case '{label}' ({extra_args:?}) must exit non-zero, stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("Warning:"),
+            "case '{label}' must fail closed without warning fallback, got stderr: {stderr}"
+        );
+    }
+
+    // End-to-end fixed-nodes selfplay run preserves CSA and TSV training dataset compatibility.
+    let tmp = TestTempDir::new("selfplay_nodes_cli_e2e");
+    let csa_path = tmp.file_path("games.csa");
+    let data_path = tmp.file_path("dataset.tsv");
+
+    let output = Command::new(bin)
+        .args([
+            "selfplay",
+            "--games",
+            "1",
+            "--threads",
+            "1",
+            "--depth",
+            "1",
+            "--nodes",
+            "300",
+            "--random-opening",
+            "2",
+            "--max-plies",
+            "30",
+            "--seed",
+            "42",
+            "--csa",
+            &csa_path,
+            "--data",
+            &data_path,
+        ])
+        .output()
+        .expect("failed to execute tabula-shogi selfplay");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "selfplay --nodes CLI must succeed, stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("FixedNodes(300"),
+        "stdout must report FixedNodes mode, got:\n{stdout}"
+    );
+
+    let csa_text = std::fs::read_to_string(&csa_path).expect("CSA file must be created");
+    assert!(csa_text.contains("V2.2"));
+    assert!(csa_text.contains("N+TabulaShogi"));
+
+    let entries = DatasetHandler::load_from_file(&data_path).expect("TSV dataset must parse");
+    assert!(
+        !entries.is_empty(),
+        "fixed-nodes selfplay must emit valid training dataset records"
+    );
+    for entry in &entries {
+        assert!(
+            Position::from_sfen(&entry.sfen).is_ok(),
+            "dataset SFEN must be valid: {}",
+            entry.sfen
+        );
+        assert!(
+            (entry.result - 0.0).abs() < 1e-6
+                || (entry.result - 0.5).abs() < 1e-6
+                || (entry.result - 1.0).abs() < 1e-6
+        );
+    }
 }

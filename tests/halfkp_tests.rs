@@ -492,3 +492,600 @@ fn test_halfkp_single_pass_load_with_sha256_and_strict_validation() {
         .expect_err("directory path must be rejected");
     assert!(!dir_err.is_empty());
 }
+
+#[test]
+fn test_halfkp_lazy_accumulator_stack_multi_ply_king_moves_and_zero_copy_null_moves() {
+    use tabula_shogi::eval::HalfKPAccumulatorStack;
+
+    let eval = HalfKPEvaluator::new();
+    let mut stack = HalfKPAccumulatorStack::new();
+    let mut pos = Position::startpos();
+
+    // Uninitialized stack must return None
+    assert!(stack.ensure_computed(&eval, &pos, 0).is_none());
+
+    // Initialize root
+    stack.init_root(&eval, &pos);
+    assert_eq!(stack.is_computed(0), [true, true]);
+    assert_eq!(
+        stack.ensure_computed(&eval, &pos, 0).unwrap().accumulation,
+        eval.compute_accumulators_full(&pos).accumulation
+    );
+
+    // 1. Multi-ply lazy chain with capture, promotion, recapture, and drop — none evaluated until deep ply
+    let chain = [
+        "7g7f", "3c3d", "2g2f", "8c8d", "2f2e", "8d8e", "6i7h", "4a3b", "8h2b+", "3a2b", "B*4e",
+    ];
+    for (idx, mv_usi) in chain.iter().enumerate() {
+        let next_ply = idx + 1;
+        let mv = Move::from_usi(mv_usi).unwrap();
+        pos.do_move(mv);
+        stack.push_move(&pos, mv, next_ply);
+        assert_eq!(
+            stack.is_computed(next_ply),
+            [false, false],
+            "push_move must defer accumulator computation at ply {next_ply}"
+        );
+    }
+    let deep_ply = chain.len();
+    let expected_deep = eval.compute_accumulators_full(&pos);
+    let materialized = stack.ensure_computed(&eval, &pos, deep_ply).unwrap();
+    assert_eq!(materialized.accumulation, expected_deep.accumulation);
+    assert_eq!(materialized.computed, [true, true]);
+    // Intermediate plies along the non-king chain are cached
+    assert_eq!(stack.is_computed(deep_ply - 1), [true, true]);
+
+    // 2. Zero-copy null move shares parent slot (both computed and lazy parent)
+    let parent_ply = deep_ply;
+    let parent_slot = stack.slot_index_for_ply(parent_ply);
+    assert_eq!(parent_slot, Some(parent_ply));
+    assert_eq!(stack.slot_index_for_ply(999), None);
+    pos.do_null_move();
+    stack.push_null_move(parent_ply + 1);
+    assert_eq!(
+        stack.slot_index_for_ply(parent_ply + 1),
+        parent_slot,
+        "null move must share parent accumulator slot zero-copy"
+    );
+    assert_eq!(
+        stack
+            .ensure_computed(&eval, &pos, parent_ply + 1)
+            .unwrap()
+            .accumulation,
+        eval.compute_accumulators_full(&pos).accumulation
+    );
+    pos.undo_null_move();
+
+    // 3. Lazy parent -> White king move -> null move -> child move -> evaluate -> verify exactness & king-ply backfill
+    let quiet_w = Move::from_usi("5a4b").unwrap(); // White king move!
+    pos.do_move(quiet_w);
+    let expected_at_king_ply = eval.compute_accumulators_full(&pos);
+    let king_ply = parent_ply + 1;
+    stack.push_move(&pos, quiet_w, king_ply);
+    assert_eq!(stack.is_computed(king_ply), [false, false]);
+
+    // Null move immediately after uncomputed White king move
+    pos.do_null_move();
+    let null_after_king_ply = king_ply + 1;
+    stack.push_null_move(null_after_king_ply);
+    assert_eq!(
+        stack.slot_index_for_ply(null_after_king_ply),
+        stack.slot_index_for_ply(king_ply)
+    );
+    // Child move after null move (White moves a pawn because null flipped turn back to White)
+    let after_null_mv = Move::from_usi("7c7d").unwrap();
+    pos.do_move(after_null_mv);
+    let child_after_null_ply = null_after_king_ply + 1;
+    stack.push_move(&pos, after_null_mv, child_after_null_ply);
+
+    let child_acc = stack
+        .ensure_computed(&eval, &pos, child_after_null_ply)
+        .unwrap();
+    assert_eq!(
+        child_acc.accumulation,
+        eval.compute_accumulators_full(&pos).accumulation
+    );
+    // Both perspectives at `king_ply` are cached: Black incrementally, White via inverse-delta
+    // backfill from `child_after_null_ply` so siblings of `king_ply` never repeat full refreshes.
+    assert_eq!(stack.is_computed(king_ply), [true, true]);
+
+    // Unwind child + null and verify `king_ply` cached accumulator is bit-exact
+    pos.undo_move();
+    pos.undo_null_move();
+    assert_eq!(
+        stack
+            .ensure_computed(&eval, &pos, king_ply)
+            .unwrap()
+            .accumulation,
+        expected_at_king_ply.accumulation
+    );
+
+    // Unwind king move and verify parent slot is still intact
+    pos.undo_move();
+    assert_eq!(
+        stack
+            .ensure_computed(&eval, &pos, parent_ply)
+            .unwrap()
+            .accumulation,
+        expected_deep.accumulation
+    );
+
+    // 4. King capture move + second king move by same side in one un-evaluated chain + drop
+    let mut kcap_pos = Position::from_sfen("4k4/9/9/9/9/9/9/4p4/4K4 b - 1").unwrap();
+    stack.init_root(&eval, &kcap_pos);
+    let kcap = Move::from_usi("5i5h").unwrap(); // Black king captures White pawn
+    kcap_pos.do_move(kcap);
+    stack.push_move(&kcap_pos, kcap, 1);
+    let w_reply = Move::from_usi("5a4b").unwrap(); // White king also moves
+    kcap_pos.do_move(w_reply);
+    stack.push_move(&kcap_pos, w_reply, 2);
+    let b_king2 = Move::from_usi("5h4h").unwrap(); // Second Black king move before any evaluation
+    kcap_pos.do_move(b_king2);
+    let expected_after_b_king2 = eval.compute_accumulators_full(&kcap_pos);
+    stack.push_move(&kcap_pos, b_king2, 3);
+    let w_reply2 = Move::from_usi("4b3b").unwrap(); // Second White king move
+    kcap_pos.do_move(w_reply2);
+    stack.push_move(&kcap_pos, w_reply2, 4);
+    let b_drop = Move::from_usi("P*5e").unwrap(); // Black drops captured pawn
+    kcap_pos.do_move(b_drop);
+    stack.push_move(&kcap_pos, b_drop, 5);
+    assert_eq!(
+        stack
+            .ensure_computed(&eval, &kcap_pos, 5)
+            .unwrap()
+            .accumulation,
+        eval.compute_accumulators_full(&kcap_pos).accumulation
+    );
+    // Backfill must stop at each side's most recent king move (ply 3 for Black, ply 4 for White)
+    assert_eq!(stack.is_computed(4), [true, true]);
+    assert_eq!(stack.is_computed(3), [true, false]);
+    assert_eq!(stack.is_computed(1), [false, false]);
+
+    // Unwind to ply 3 and verify exactness after partial backfill
+    kcap_pos.undo_move();
+    kcap_pos.undo_move();
+    assert_eq!(
+        stack
+            .ensure_computed(&eval, &kcap_pos, 3)
+            .unwrap()
+            .accumulation,
+        expected_after_b_king2.accumulation
+    );
+
+    // 5. clear() resets root initialization
+    stack.clear();
+    assert!(stack.ensure_computed(&eval, &kcap_pos, 0).is_none());
+}
+
+#[test]
+fn test_halfkp_lazy_accumulator_stack_randomized_tree_with_null_moves_and_backtracking() {
+    use tabula_shogi::eval::HalfKPAccumulatorStack;
+
+    let eval = HalfKPEvaluator::new();
+    let mut stack = HalfKPAccumulatorStack::new();
+    let mut rng = SimpleRng::new(0x5A17_C0DE_1234_5678);
+
+    // Positions rich in king moves, captures, drops, promotions, and pins
+    let fixtures = [
+        "lnsg3nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b Pp 35",
+        "ln1gk1snl/1r4gb1/p1pPpp1pp/1p4p2/9/2P4P1/PP2PP2P/1B5R1/LNSGKGSNL b Pps 41",
+        "4k4/9/4P4/9/4r4/9/4G4/4K4/9 b Gp 1",
+    ];
+
+    const MAX_PLY: usize = 5;
+
+    fn walk_tree(
+        eval: &HalfKPEvaluator,
+        stack: &mut HalfKPAccumulatorStack,
+        pos: &mut Position,
+        ply: usize,
+        allow_null: bool,
+        rng: &mut SimpleRng,
+        eval_count: &mut usize,
+    ) {
+        // Lazily evaluate only ~35% of visited nodes so multi-ply dirty chains and
+        // un-evaluated king moves + null moves are heavily exercised.
+        if (rng.next_u64() % 100) < 35 {
+            let acc = stack
+                .ensure_computed(eval, pos, ply)
+                .expect("initialized stack must materialize");
+            let full = eval.compute_accumulators_full(pos);
+            assert_eq!(
+                acc.accumulation,
+                full.accumulation,
+                "lazy accumulator diverged at ply {ply} (sfen={})",
+                pos.to_sfen()
+            );
+            *eval_count += 1;
+        }
+        if ply >= MAX_PLY {
+            return;
+        }
+
+        // Occasionally inject a zero-copy null move (even when parent ply is uncomputed)
+        if allow_null
+            && ply > 0
+            && !pos.is_in_check(pos.side_to_move)
+            && rng.next_u64().is_multiple_of(3)
+        {
+            let parent_slot = stack.slot_index_for_ply(ply);
+            pos.do_null_move();
+            stack.push_null_move(ply + 1);
+            assert_eq!(stack.slot_index_for_ply(ply + 1), parent_slot);
+            walk_tree(eval, stack, pos, ply + 1, false, rng, eval_count);
+            pos.undo_null_move();
+        }
+
+        let moves = MoveGenerator::generate_legal_moves(pos);
+        if moves.is_empty() {
+            return;
+        }
+        // Sample 2 siblings per node (preferring king moves / captures / drops when available)
+        let branches = moves.len().min(2);
+        for b in 0..branches {
+            let mv = if b == 0 {
+                moves
+                    .iter()
+                    .copied()
+                    .find(|m| {
+                        m.from().is_some_and(|f| {
+                            pos.board[f.index()].is_some_and(|p| {
+                                p.piece_type == tabula_shogi::types::PieceType::King
+                            })
+                        })
+                    })
+                    .unwrap_or_else(|| moves[rng.gen_range(moves.len())])
+            } else {
+                moves[rng.gen_range(moves.len())]
+            };
+            pos.do_move(mv);
+            stack.push_move(pos, mv, ply + 1);
+            walk_tree(eval, stack, pos, ply + 1, true, rng, eval_count);
+            pos.undo_move();
+        }
+    }
+
+    let mut total_evals = 0usize;
+    for sfen in fixtures {
+        let mut pos = Position::from_sfen(sfen).unwrap();
+        let orig_sfen = pos.to_sfen();
+        stack.init_root(&eval, &pos);
+        walk_tree(
+            &eval,
+            &mut stack,
+            &mut pos,
+            0,
+            true,
+            &mut rng,
+            &mut total_evals,
+        );
+        assert_eq!(pos.to_sfen(), orig_sfen);
+    }
+    assert!(
+        total_evals >= 30,
+        "expected >=30 lazy evaluations, got {total_evals}"
+    );
+}
+
+#[test]
+fn test_halfkp_search_debug_parity_across_king_moves_pins_and_null_moves() {
+    use std::sync::Arc;
+    use tabula_shogi::eval::EvalMode;
+    use tabula_shogi::search::SearchEngine;
+
+    let eval = Arc::new(HalfKPEvaluator::new());
+    let mut engine = SearchEngine::new(8)
+        .with_eval_mode(EvalMode::HalfKP(Arc::clone(&eval)))
+        .with_use_book(false);
+
+    let fixtures = [
+        // Active midgame with hand pieces, captures, drops, and null-move opportunities
+        "lnsg3nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b Pp 35",
+        // Pinned pieces (exercises rejected pseudo-legal moves) + active kings
+        "4k4/4r4/9/9/4G4/4K4/9/9/9 b Pp 1",
+        // Tactical promotion + capture + checks
+        "ln1gk1snl/1r4gb1/p1pPpp1pp/1p4p2/9/2P4P1/PP2PP2P/1B5R1/LNSGKGSNL b Psp 41",
+    ];
+
+    for sfen in fixtures {
+        engine.clear();
+        let mut pos = Position::from_sfen(sfen).unwrap();
+        let orig_sfen = pos.to_sfen();
+        // Depth 4 exercises NMP (depth>=3), LMR, PVS, RFP, Futility, qsearch, and debug_verify_halfkp_accumulator
+        let outcome = engine.search_fixed_depth_outcome(&mut pos, 4);
+        assert!(outcome.best_move().is_some());
+        assert_eq!(pos.to_sfen(), orig_sfen);
+    }
+
+    // Also verify search_with_temperature initializes root and stays bit-exact under debug verification
+    let mut temp_pos = Position::from_sfen(fixtures[0]).unwrap();
+    let orig_temp_sfen = temp_pos.to_sfen();
+    let (mv, _) = engine.search_with_temperature(&mut temp_pos, 3, 1.0, 0x1234_5678);
+    assert!(mv.is_some());
+    assert_eq!(temp_pos.to_sfen(), orig_temp_sfen);
+}
+
+#[test]
+fn test_halfkp_32byte_alignment_for_accumulators_and_weight_rows() {
+    use tabula_shogi::eval::{HalfKPAccumulator, HalfKPAccumulatorStack};
+
+    assert_eq!(
+        std::mem::align_of::<HalfKPAccumulator>(),
+        32,
+        "HalfKPAccumulator must be 32-byte aligned"
+    );
+    assert_eq!(
+        std::mem::align_of::<HalfKPEvaluator>(),
+        32,
+        "HalfKPEvaluator must be 32-byte aligned"
+    );
+
+    let eval = HalfKPEvaluator::new();
+    assert_eq!(
+        eval.output_weights.as_ptr() as usize % 32,
+        0,
+        "output_weights must be 32-byte aligned"
+    );
+    assert_eq!(
+        eval.feature_biases.as_ptr() as usize % 32,
+        0,
+        "feature_biases must be 32-byte aligned"
+    );
+    assert_eq!(
+        std::mem::size_of_val(&eval.feature_weights[0]),
+        HALFKP_HIDDEN_SIZE * std::mem::size_of::<i16>(),
+        "feature weight rows must remain 256 B with zero padding"
+    );
+    for idx in [0, 1, 7, 128, HALFKP_INPUT_SIZE - 1] {
+        assert_eq!(
+            eval.feature_weights[idx].as_ptr() as usize % 32,
+            0,
+            "feature_weights[{idx}] must be 32-byte aligned"
+        );
+    }
+
+    let mut stack = HalfKPAccumulatorStack::new();
+    let pos = Position::startpos();
+    stack.init_root(&eval, &pos);
+    let root_acc = stack.ensure_computed(&eval, &pos, 0).unwrap();
+    assert_eq!(
+        root_acc.accumulation[0].as_ptr() as usize % 32,
+        0,
+        "Black accumulator array must be 32-byte aligned"
+    );
+    assert_eq!(
+        root_acc.accumulation[1].as_ptr() as usize % 32,
+        0,
+        "White accumulator array must be 32-byte aligned"
+    );
+}
+
+#[test]
+fn test_halfkp_simd_parity_on_trained_random_and_boundary_tabu_hk2_models() {
+    use tabula_shogi::eval::halfkp_simd;
+    use tabula_shogi::eval::{
+        HalfKPAccumulatorStack, HalfKPInitPolicy, HalfKPTargetPolicy, HalfKPTrainSessionConfig,
+        HalfKPTrainSource, train_halfkp_session,
+    };
+    use tabula_shogi::selfplay::dataset::DatasetEntry;
+    use tabula_shogi::types::{Color, Piece, PieceType};
+
+    let fixtures = [
+        Position::startpos().to_sfen(),
+        "lnsg3nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b Pp 35"
+            .to_string(),
+        "ln1gk1snl/1r4gb1/p1pPpp1pp/1p4p2/9/2P4P1/PP2PP2P/1B5R1/LNSGKGSNL w Pps 41".to_string(),
+        "4k4/9/4P4/9/4r4/9/4G4/4K4/9 b Gp 1".to_string(),
+    ];
+
+    let compute_scalar_acc = |eval: &HalfKPEvaluator, pos: &Position| {
+        let mut scalar_acc = [[0i32; HALFKP_HIDDEN_SIZE]; 2];
+        for color in [Color::Black, Color::White] {
+            let c_idx = color.index();
+            for (dst, &b) in scalar_acc[c_idx].iter_mut().zip(eval.feature_biases.iter()) {
+                *dst = b as i32;
+            }
+            for feat in HalfKPEvaluator::extract_halfkp_features(pos, color) {
+                for (dst, &w) in scalar_acc[c_idx]
+                    .iter_mut()
+                    .zip(eval.feature_weights[feat].iter())
+                {
+                    *dst += w as i32;
+                }
+            }
+        }
+        scalar_acc
+    };
+
+    let verify_model_parity = |label: &str, eval: &HalfKPEvaluator| {
+        let mut stack = HalfKPAccumulatorStack::new();
+        for sfen in &fixtures {
+            let mut pos = Position::from_sfen(sfen).unwrap();
+            let simd_full = eval.compute_accumulators_full(&pos);
+            let scalar_acc = compute_scalar_acc(eval, &pos);
+            assert_eq!(
+                simd_full.accumulation, scalar_acc,
+                "{label}: full refresh diverged from scalar on sfen={sfen}"
+            );
+
+            let (m_scalar, o_scalar) = match pos.side_to_move {
+                Color::Black => (&scalar_acc[0], &scalar_acc[1]),
+                Color::White => (&scalar_acc[1], &scalar_acc[0]),
+            };
+            let expected_cp = halfkp_simd::evaluate_output_layer_scalar(
+                m_scalar,
+                o_scalar,
+                &eval.output_weights,
+                eval.output_bias,
+            );
+            assert_eq!(
+                eval.evaluate_with_accumulator(&pos, &simd_full),
+                expected_cp,
+                "{label}: evaluate_with_accumulator diverged from scalar on sfen={sfen}"
+            );
+
+            // Exercise lazy fused delta updates and in-place updates on legal moves
+            stack.init_root(eval, &pos);
+            let mut in_place_acc = simd_full;
+            let legal_moves = MoveGenerator::generate_legal_moves(&mut pos);
+            for &mv in legal_moves.iter().take(6) {
+                pos.do_move(mv);
+                stack.push_move(&pos, mv, 1);
+                let lazy = stack.ensure_computed(eval, &pos, 1).unwrap();
+                eval.update_accumulator_after_move(&mut in_place_acc, &pos, mv);
+
+                let child_scalar = compute_scalar_acc(eval, &pos);
+                assert_eq!(
+                    lazy.accumulation, child_scalar,
+                    "{label}: lazy delta diverged on move {mv:?}"
+                );
+                assert_eq!(
+                    in_place_acc.accumulation, child_scalar,
+                    "{label}: in-place delta diverged on move {mv:?}"
+                );
+
+                let (cm, co) = match pos.side_to_move {
+                    Color::Black => (&child_scalar[0], &child_scalar[1]),
+                    Color::White => (&child_scalar[1], &child_scalar[0]),
+                };
+                assert_eq!(
+                    eval.evaluate_with_accumulator(&pos, lazy),
+                    halfkp_simd::evaluate_output_layer_scalar(
+                        cm,
+                        co,
+                        &eval.output_weights,
+                        eval.output_bias,
+                    ),
+                    "{label}: child output eval diverged on move {mv:?}"
+                );
+
+                pos.undo_move();
+                in_place_acc = simd_full;
+            }
+        }
+    };
+
+    let temp = TestTempDir::new("halfkp_simd_parity");
+
+    // 1. Trained TABU_HK2 model (saved & reloaded via TABU_HK2 format)
+    let trained_path = temp.file_path("trained.bin");
+    let mut entries: Vec<DatasetEntry> = fixtures
+        .iter()
+        .enumerate()
+        .map(|(idx, sfen)| DatasetEntry {
+            sfen: sfen.clone(),
+            score: if idx % 2 == 0 { 350 } else { -275 },
+            result: if idx % 2 == 0 { 1.0 } else { 0.0 },
+            move_usi: "7g7f".to_string(),
+        })
+        .collect();
+    let outcome = train_halfkp_session(
+        HalfKPTrainSessionConfig {
+            init: HalfKPInitPolicy::Fresh,
+            target: HalfKPTargetPolicy::OutcomeOnly,
+            epochs: 2,
+            batch_size: 2,
+            lr: 0.05,
+            k: 600.0,
+            model_output_path: Some(trained_path.clone()),
+            checkpoint_output_path: None,
+            checkpoint_interval_batches: 0,
+            persist_each_epoch: false,
+        },
+        HalfKPTrainSource::InMemory {
+            entries: &mut entries,
+            shuffle_seed: 36,
+        },
+    )
+    .expect("training small TABU_HK2 model must succeed");
+    assert!(outcome.final_loss.total_loss.is_finite());
+    let trained_loaded = HalfKPEvaluator::load_from_file(&trained_path).expect("load trained HK2");
+    verify_model_parity("trained_TABU_HK2", &trained_loaded);
+
+    // 2. Random TABU_HK2 model
+    let mut rng = SimpleRng::new(0x51AD_51AD_2026_0036);
+    let mut random_eval = HalfKPEvaluator::new();
+    for b in &mut random_eval.feature_biases {
+        *b = (rng.next_u64() >> 48) as i16;
+    }
+    for w in &mut random_eval.output_weights {
+        *w = (rng.next_u64() >> 48) as i16;
+    }
+    random_eval.output_bias = (rng.next_u64() >> 32) as i32;
+    for sfen in &fixtures {
+        let pos = Position::from_sfen(sfen).unwrap();
+        for color in [Color::Black, Color::White] {
+            for feat in HalfKPEvaluator::extract_halfkp_features(&pos, color) {
+                for w in &mut random_eval.feature_weights[feat] {
+                    *w = (rng.next_u64() >> 48) as i16;
+                }
+            }
+        }
+    }
+    let random_path = temp.file_path("random.bin");
+    random_eval.save_to_file(&random_path).unwrap();
+    let random_loaded = HalfKPEvaluator::load_from_file(&random_path).unwrap();
+    verify_model_parity("random_TABU_HK2", &random_loaded);
+
+    // 3. Extreme boundary TABU_HK2 model (±32767, i16::MIN, negative half-tie bias)
+    let mut boundary_eval = HalfKPEvaluator::new();
+    for (i, b) in boundary_eval.feature_biases.iter_mut().enumerate() {
+        *b = match i % 4 {
+            0 => i16::MAX,
+            1 => -i16::MAX,
+            2 => i16::MIN,
+            _ => 0,
+        };
+    }
+    for (i, w) in boundary_eval.output_weights.iter_mut().enumerate() {
+        *w = if i % 3 == 0 {
+            i16::MAX
+        } else if i % 3 == 1 {
+            -i16::MAX
+        } else {
+            i16::MIN
+        };
+    }
+    boundary_eval.output_bias = -(HALFKP_OUTPUT_DIVISOR / 2) as i32;
+    for sfen in &fixtures {
+        let pos = Position::from_sfen(sfen).unwrap();
+        for color in [Color::Black, Color::White] {
+            for feat in HalfKPEvaluator::extract_halfkp_features(&pos, color) {
+                for (i, w) in boundary_eval.feature_weights[feat].iter_mut().enumerate() {
+                    *w = if (feat + i) % 2 == 0 {
+                        i16::MAX
+                    } else {
+                        -i16::MAX
+                    };
+                }
+            }
+        }
+    }
+    let boundary_path = temp.file_path("boundary.bin");
+    boundary_eval.save_to_file(&boundary_path).unwrap();
+    let boundary_loaded = HalfKPEvaluator::load_from_file(&boundary_path).unwrap();
+    verify_model_parity("boundary_TABU_HK2", &boundary_loaded);
+
+    // 4. Malformed >64-feature position exercises multi-flush batching in compute_accumulator_full_into
+    let mut crowded = Position::startpos();
+    for sq_idx in 0..81 {
+        if crowded.board[sq_idx].is_none() {
+            crowded.board[sq_idx] = Some(Piece::new(PieceType::Pawn, Color::Black));
+        }
+    }
+    for side in 0..2 {
+        for h_idx in 0..7 {
+            crowded.hand[side][h_idx] = 18;
+        }
+    }
+    let feats_b = HalfKPEvaluator::extract_halfkp_features(&crowded, Color::Black);
+    assert!(
+        feats_b.len() > 200,
+        "crowded fixture must exercise multiple 64-row flushes"
+    );
+    let expected_crowded = compute_scalar_acc(&boundary_loaded, &crowded)[Color::Black.index()];
+    assert_eq!(
+        boundary_loaded.compute_accumulator_full(&crowded, Color::Black),
+        expected_crowded
+    );
+}

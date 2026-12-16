@@ -1,4 +1,5 @@
 use super::engine::MATE_SCORE;
+use super::tt::NodeType;
 use crate::board::Position;
 use crate::types::{Move, PieceType};
 
@@ -7,6 +8,9 @@ pub const REVERSE_FUTILITY_MARGIN: i32 = 120;
 pub const FUTILITY_MARGIN: i32 = 180;
 /// 詰みスコア域と通常評価域の境界（既存の `MATE_SCORE - 200` と統一）
 pub const NON_MATE_SCORE_BOUND: i32 = MATE_SCORE - 200;
+
+/// 構造化 NMP（Null-Move Pruning）の適用最小深さ（ADR-0010 第 2 層: cp 定数ゼロ）
+pub const NMP_MIN_DEPTH: u8 = 3;
 
 /// 単純 LMP（Late Move Pruning）を適用する最大深さ（cp 定数ゼロ・`improving` なし）
 pub const LMP_MAX_DEPTH: u8 = 3;
@@ -17,6 +21,65 @@ pub const LMP_BASE: usize = 3;
 #[inline(always)]
 pub const fn is_non_mate_score(score: i32) -> bool {
     score > -NON_MATE_SCORE_BOUND && score < NON_MATE_SCORE_BOUND
+}
+
+/// 構造化 NMP の深さのみ依存リダクション `R = 3 + depth / 6`（ADR-0010 第 2 層: cp 評価差項なし）
+#[inline(always)]
+pub const fn nmp_reduction(depth: u8) -> u8 {
+    3 + depth / 6
+}
+
+/// 構造化 NMP 子探索の残深さ `depth.saturating_sub(1 + R)`
+#[inline(always)]
+pub const fn nmp_child_depth(depth: u8) -> u8 {
+    depth.saturating_sub(1 + nmp_reduction(depth))
+}
+
+/// TT 境界による静的評価値の精緻化（cp 定数ゼロ: Exact / 厳格な LowerBound / 厳格な UpperBound のみ適用）
+#[inline(always)]
+pub const fn refine_eval_with_tt(static_eval: i32, tt_bound: Option<(NodeType, i32)>) -> i32 {
+    match tt_bound {
+        Some((NodeType::Exact, tt_score)) => tt_score,
+        Some((NodeType::LowerBound, tt_score)) if tt_score > static_eval => tt_score,
+        Some((NodeType::UpperBound, tt_score)) if tt_score < static_eval => tt_score,
+        _ => static_eval,
+    }
+}
+
+/// 構造化 NMP の発火判定入力（普遍構造ガードのみ・cp 定数ゼロ）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NmpInput {
+    pub allow_null: bool,
+    pub is_pv: bool,
+    pub in_check: bool,
+    pub depth: u8,
+    pub ply: usize,
+    pub beta: i32,
+    pub refined_eval: Option<i32>,
+}
+
+/// 構造化 NMP の発火条件判定（普遍構造ガードのみ・cp 定数ゼロ）
+#[inline(always)]
+pub const fn can_null_move_prune(input: NmpInput) -> bool {
+    if !input.allow_null
+        || input.is_pv
+        || input.in_check
+        || input.depth < NMP_MIN_DEPTH
+        || input.ply == 0
+        || !is_non_mate_score(input.beta)
+    {
+        return false;
+    }
+    match input.refined_eval {
+        Some(eval) => eval >= input.beta,
+        None => false,
+    }
+}
+
+/// 構造化 NMP のカットオフスコア返却（`null_score >= beta` なら偽詰みスコアを含め fail-hard の `beta` へクランプ）
+#[inline(always)]
+pub const fn nmp_cutoff_score(null_score: i32, beta: i32) -> Option<i32> {
+    if null_score >= beta { Some(beta) } else { None }
 }
 
 /// 単純 LMP の許可合法手数上限（`depth in 1..=LMP_MAX_DEPTH` のみ `Some(3 + d * d)`）
@@ -467,5 +530,147 @@ mod tests {
             rejected_non_checks * 100 / total_non_checks >= 70,
             "may_give_check should reject >= 70% of non-checking moves (rejected {rejected_non_checks}/{total_non_checks})"
         );
+    }
+
+    #[test]
+    fn nmp_reduction_and_child_depth_depend_only_on_depth() {
+        assert_eq!(NMP_MIN_DEPTH, 3);
+        // R = 3 + depth / 6, child_depth = depth.saturating_sub(1 + R)
+        assert_eq!(nmp_reduction(3), 3);
+        assert_eq!(nmp_child_depth(3), 0);
+        assert_eq!(nmp_reduction(4), 3);
+        assert_eq!(nmp_child_depth(4), 0);
+        assert_eq!(nmp_reduction(5), 3);
+        assert_eq!(nmp_child_depth(5), 1);
+        assert_eq!(nmp_reduction(6), 4);
+        assert_eq!(nmp_child_depth(6), 1);
+        assert_eq!(nmp_reduction(7), 4);
+        assert_eq!(nmp_child_depth(7), 2);
+        assert_eq!(nmp_reduction(11), 4);
+        assert_eq!(nmp_child_depth(11), 6);
+        assert_eq!(nmp_reduction(12), 5);
+        assert_eq!(nmp_child_depth(12), 6);
+        assert_eq!(nmp_reduction(18), 6);
+        assert_eq!(nmp_child_depth(18), 11);
+        // u8::MAX must not overflow
+        assert_eq!(nmp_reduction(u8::MAX), 45);
+        assert_eq!(nmp_child_depth(u8::MAX), 209);
+    }
+
+    #[test]
+    fn refine_eval_with_tt_applies_exact_lower_and_upper_bounds_only_when_tighter() {
+        use super::super::tt::NodeType;
+
+        // No TT entry keeps raw static_eval
+        assert_eq!(refine_eval_with_tt(120, None), 120);
+
+        // Exact replaces static_eval in either direction
+        assert_eq!(refine_eval_with_tt(120, Some((NodeType::Exact, 250))), 250);
+        assert_eq!(refine_eval_with_tt(120, Some((NodeType::Exact, -80))), -80);
+
+        // LowerBound raises eval only if tt_score > static_eval
+        assert_eq!(
+            refine_eval_with_tt(120, Some((NodeType::LowerBound, 200))),
+            200
+        );
+        assert_eq!(
+            refine_eval_with_tt(120, Some((NodeType::LowerBound, 120))),
+            120
+        );
+        assert_eq!(
+            refine_eval_with_tt(120, Some((NodeType::LowerBound, 50))),
+            120
+        );
+
+        // UpperBound lowers eval only if tt_score < static_eval
+        assert_eq!(
+            refine_eval_with_tt(120, Some((NodeType::UpperBound, 50))),
+            50
+        );
+        assert_eq!(
+            refine_eval_with_tt(120, Some((NodeType::UpperBound, 120))),
+            120
+        );
+        assert_eq!(
+            refine_eval_with_tt(120, Some((NodeType::UpperBound, 300))),
+            120
+        );
+    }
+
+    #[test]
+    fn can_null_move_prune_enforces_universal_structural_guards_and_false_mate_clamp() {
+        let base = NmpInput {
+            allow_null: true,
+            is_pv: false,
+            in_check: false,
+            depth: 3,
+            ply: 1,
+            beta: 100,
+            refined_eval: Some(200),
+        };
+
+        // Normal firing: allow_null, !is_pv, !in_check, depth >= 3, ply > 0, non-mate beta, refined_eval >= beta
+        assert!(can_null_move_prune(NmpInput {
+            refined_eval: Some(100),
+            ..base
+        }));
+        assert!(can_null_move_prune(NmpInput {
+            depth: 6,
+            ply: 4,
+            refined_eval: Some(250),
+            ..base
+        }));
+
+        // Boundary failures on each individual guard
+        assert!(!can_null_move_prune(NmpInput {
+            allow_null: false,
+            ..base
+        }));
+        assert!(!can_null_move_prune(NmpInput {
+            is_pv: true,
+            ..base
+        }));
+        assert!(!can_null_move_prune(NmpInput {
+            in_check: true,
+            ..base
+        }));
+        assert!(!can_null_move_prune(NmpInput { depth: 2, ..base }));
+        assert!(!can_null_move_prune(NmpInput { ply: 0, ..base }));
+        assert!(!can_null_move_prune(NmpInput {
+            refined_eval: Some(99),
+            ..base
+        }));
+        assert!(!can_null_move_prune(NmpInput {
+            refined_eval: None,
+            ..base
+        }));
+
+        // Positive and negative mate-score beta boundaries
+        assert!(!can_null_move_prune(NmpInput {
+            beta: NON_MATE_SCORE_BOUND,
+            refined_eval: Some(MATE_SCORE),
+            ..base
+        }));
+        assert!(!can_null_move_prune(NmpInput {
+            beta: -NON_MATE_SCORE_BOUND,
+            refined_eval: Some(0),
+            ..base
+        }));
+        assert!(can_null_move_prune(NmpInput {
+            beta: NON_MATE_SCORE_BOUND - 1,
+            refined_eval: Some(NON_MATE_SCORE_BOUND - 1),
+            ..base
+        }));
+        assert!(can_null_move_prune(NmpInput {
+            beta: -(NON_MATE_SCORE_BOUND - 1),
+            refined_eval: Some(-(NON_MATE_SCORE_BOUND - 1)),
+            ..base
+        }));
+
+        // Fail-hard beta clamp suppresses false mate scores returned by null-move search
+        assert_eq!(nmp_cutoff_score(99, 100), None);
+        assert_eq!(nmp_cutoff_score(100, 100), Some(100));
+        assert_eq!(nmp_cutoff_score(500, 100), Some(100));
+        assert_eq!(nmp_cutoff_score(MATE_SCORE - 3, 100), Some(100));
     }
 }

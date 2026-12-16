@@ -5,8 +5,11 @@ pub struct SelfPlayConfig {
     pub num_games: usize,
     /// 並行実行スレッド数
     pub threads: usize,
-    /// 探索深さ (0の場合は時間制限などを利用可能だが、基本は固定深さ)
+    /// 探索深さ (序盤温度サンプリングおよび固定深さモード時の探索深さ)
     pub depth: u8,
+    /// 序盤以降の決定論的着手 (`ply > temperature_plies`) の 1 手あたり固定ノード上限
+    /// (`None` の場合は従来の `depth` 固定深さ探索を維持)
+    pub nodes: Option<u64>,
     /// 多様性を生むための序盤ランダム着手手数
     pub random_opening_plies: usize,
     /// 1対局あたりの最大手数 (これを超えると引き分け)
@@ -37,6 +40,7 @@ impl Default for SelfPlayConfig {
             num_games: 10,
             threads: 1,
             depth: 3,
+            nodes: None,
             random_opening_plies: 8,
             max_plies: 320,
             resign_threshold: -2500,
@@ -49,5 +53,37 @@ impl Default for SelfPlayConfig {
             start_game_id: 0,
             use_book: false,
         }
+    }
+}
+
+impl SelfPlayConfig {
+    /// 設定値の数値範囲および出力パスの整合性を fail-closed 検証する
+    pub fn validate(&self) -> Result<(), String> {
+        if self.threads == 0 {
+            return Err("Invalid --threads: 0 (must be >= 1)".to_string());
+        }
+        if self.depth == 0 {
+            return Err("Invalid --depth: 0 (must be >= 1)".to_string());
+        }
+        if self.nodes == Some(0) {
+            return Err("Invalid --nodes: 0 (must be >= 1)".to_string());
+        }
+        if self.max_plies == 0 {
+            return Err("Invalid --max-plies: 0 (must be >= 1)".to_string());
+        }
+        if self.tt_size_mb == 0 {
+            return Err("Invalid --tt-size: 0 (must be >= 1)".to_string());
+        }
+        if let Some(ref path) = self.csa_output
+            && path.trim().is_empty()
+        {
+            return Err("Invalid --csa: path must not be empty".to_string());
+        }
+        if let Some(ref path) = self.data_output
+            && path.trim().is_empty()
+        {
+            return Err("Invalid --data: path must not be empty".to_string());
+        }
+        Ok(())
     }
 }

@@ -29,6 +29,7 @@ impl Default for PartitionConfig {
                 num_games: 20,
                 threads: 4,
                 depth: 2,
+                nodes: None,
                 random_opening_plies: 8,
                 max_plies: 300,
                 resign_threshold: -2500,
@@ -117,6 +118,7 @@ impl PartitionedSelfPlayManager {
         if config.output_dir.trim().is_empty() {
             return Err("Partition output_dir must not be empty".to_string());
         }
+        config.base_config.validate()?;
         let overall_start = Instant::now();
         fs::create_dir_all(&config.output_dir).map_err(|e| {
             format!(
@@ -159,13 +161,17 @@ impl PartitionedSelfPlayManager {
                 games_per_part
             };
 
-            let expected_signature = format!(
-                "part={part_idx}\ngames={games_this_part}\nstart_id={start_game_id}\ndepth={}\nseed=0x{:X}\n",
-                config.base_config.depth, config.base_config.seed
-            );
+            let signature = PartitionSignature {
+                part_idx,
+                games: games_this_part,
+                start_id: start_game_id,
+                depth: config.base_config.depth,
+                seed: config.base_config.seed,
+                nodes: config.base_config.nodes,
+            };
 
             // 既に完了マーカーが存在し、かつ設定署名が完全一致するか照合（厳格な Resume 機能）
-            if can_resume_partition(&done_path, &tsv_path, &expected_signature)? {
+            if can_resume_partition(&done_path, &tsv_path, &signature)? {
                 println!(
                     "[Resume] Partition {:04}/{} already completed with matching config. Skipping.",
                     part_idx + 1,
@@ -222,8 +228,10 @@ impl PartitionedSelfPlayManager {
 
             // 2. 厳格な設定署名を含む完了マーカーを原子的作成（途中障害で 0 byte .done を残さない）
             let marker_content = format!(
-                "{expected_signature}plies={}\nio_errors={}\n",
-                part_stats.total_plies, part_stats.io_errors
+                "{}plies={}\nio_errors={}\n",
+                signature.format_prefix(),
+                part_stats.total_plies,
+                part_stats.io_errors
             );
             write_done_marker_atomic(&done_path, &marker_content).map_err(|e| {
                 format!(
@@ -264,10 +272,39 @@ fn path_exists_fail_closed(path: &Path) -> io::Result<bool> {
     }
 }
 
+struct PartitionSignature {
+    part_idx: usize,
+    games: usize,
+    start_id: usize,
+    depth: u8,
+    seed: u64,
+    nodes: Option<u64>,
+}
+
+impl PartitionSignature {
+    fn format_prefix(&self) -> String {
+        let mut s = format!(
+            "part={}\ngames={}\nstart_id={}\ndepth={}\nseed=0x{:X}\n",
+            self.part_idx, self.games, self.start_id, self.depth, self.seed
+        );
+        if let Some(nodes) = self.nodes {
+            s.push_str(&format!("nodes={nodes}\n"));
+        }
+        s
+    }
+
+    fn matches(&self, existing_done: &str) -> bool {
+        let prefix = self.format_prefix();
+        existing_done
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| self.nodes.is_some() || !rest.starts_with("nodes="))
+    }
+}
+
 fn can_resume_partition(
     done_path: &Path,
     tsv_path: &Path,
-    expected_signature: &str,
+    signature: &PartitionSignature,
 ) -> Result<bool, String> {
     let has_done = path_exists_fail_closed(done_path).map_err(|e| {
         format!(
@@ -287,7 +324,7 @@ fn can_resume_partition(
 
     let existing_done = fs::read_to_string(done_path)
         .map_err(|e| format!("Failed to read done marker '{}': {e}", done_path.display()))?;
-    if existing_done.starts_with(expected_signature) {
+    if signature.matches(&existing_done) {
         Ok(true)
     } else {
         println!(
@@ -380,5 +417,34 @@ mod tests {
             ..Default::default()
         };
         assert!(PartitionedSelfPlayManager::run(cfg_empty).is_err());
+    }
+
+    #[test]
+    fn partition_signature_distinguishes_fixed_depth_and_fixed_nodes_modes() {
+        let base = PartitionSignature {
+            part_idx: 0,
+            games: 10,
+            start_id: 0,
+            depth: 2,
+            seed: 0x1234,
+            nodes: None,
+        };
+        let n500 = PartitionSignature {
+            nodes: Some(500),
+            ..base
+        };
+        let n1000 = PartitionSignature {
+            nodes: Some(1000),
+            ..base
+        };
+
+        let done_base = format!("{}plies=100\nio_errors=0\n", base.format_prefix());
+        let done_n500 = format!("{}plies=100\nio_errors=0\n", n500.format_prefix());
+
+        assert!(base.matches(&done_base));
+        assert!(!base.matches(&done_n500));
+        assert!(n500.matches(&done_n500));
+        assert!(!n500.matches(&done_base));
+        assert!(!n1000.matches(&done_n500));
     }
 }

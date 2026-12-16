@@ -1788,3 +1788,502 @@ fn extension_cleanup_preserves_check_chain_1mib_stack_halfkp_and_exact_short_mat
     assert_eq!(root_tt.score, ref_d3.score());
     assert_eq!(root_tt.best_move, ref_d3.best_move());
 }
+
+#[test]
+fn search_fixed_nodes_bounds_budget_overrides_cap_and_stops_early() {
+    use tabula_shogi::search::SearchOutcome;
+    let mut engine = SearchEngine::new(4).with_use_book(false);
+
+    // 1. Fixed-nodes search overrides a lower engine.max_nodes safety cap, stays within budget,
+    //    and leaves engine.max_nodes untouched afterwards.
+    engine.max_nodes = Some(50);
+    let mut start = Position::startpos();
+    let start_before = start.to_sfen();
+    let start_legal = MoveGenerator::generate_legal_moves(&mut start);
+    let out = engine.search_fixed_nodes_outcome(&mut start, 600);
+    assert_eq!(start.to_sfen(), start_before);
+    assert_eq!(
+        engine.max_nodes,
+        Some(50),
+        "search_fixed_nodes_outcome must preserve caller engine.max_nodes"
+    );
+    assert!(
+        engine.nodes() > 50 && engine.nodes() <= 600,
+        "fixed-nodes budget (600) must override engine.max_nodes (50) and stay <= 600, got {}",
+        engine.nodes()
+    );
+    let best = out.best_move().expect("startpos must yield a legal move");
+    assert!(start_legal.contains(&best));
+    assert!(out.completed_depth() >= 1);
+
+    // 2. Stops early on proven mate (1-ply and 3-ply) well below a large node budget.
+    engine.clear();
+    let mut mate1 = Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 30").unwrap();
+    let mate1_out = engine.search_fixed_nodes_outcome(&mut mate1, 50_000);
+    assert_eq!(mate1_out.best_move().unwrap().to_usi(), "G*5b");
+    assert_eq!(mate1_out.score(), 27_999);
+    assert!(
+        engine.nodes() < 5_000,
+        "1-ply mate must stop early well below 50_000 nodes, got {}",
+        engine.nodes()
+    );
+
+    engine.clear();
+    let mut mate3 = Position::from_sfen("7sk/9/7PP/9/9/9/9/9/4K4 b 2G 1").unwrap();
+    let mate3_out = engine.search_fixed_nodes_outcome(&mut mate3, 50_000);
+    assert_eq!(mate3_out.score(), 27_997);
+    assert!(
+        engine.nodes() < 20_000,
+        "3-ply mate must stop early well below 50_000 nodes, got {}",
+        engine.nodes()
+    );
+
+    // 3. Stops early on single legal move (depth 1) without exhausting a large node budget.
+    engine.clear();
+    let mut single_pos = Position::from_sfen("4k4/9/9/9/9/9/8r/7p1/8K b - 1").unwrap();
+    assert!(!single_pos.is_in_check(single_pos.side_to_move.opposite()));
+    let single_legal = MoveGenerator::generate_legal_moves(&mut single_pos);
+    assert_eq!(
+        single_legal.len(),
+        1,
+        "fixture must have exactly one legal move, got {single_legal:?}"
+    );
+    let single_out = engine.search_fixed_nodes_outcome(&mut single_pos, 50_000);
+    assert_eq!(single_out.best_move(), Some(single_legal[0]));
+    assert!(
+        matches!(single_out, SearchOutcome::Completed { depth: 1, .. }),
+        "single legal move must stop early after depth 1, got {single_out:?}"
+    );
+    assert!(
+        engine.nodes() < 1_000,
+        "single legal move must stop early well below 50_000 nodes, got {}",
+        engine.nodes()
+    );
+
+    // 4. Returns NoLegalMoves cleanly when mated.
+    engine.clear();
+    let mut mated_pos = Position::from_sfen("4k4/9/9/9/9/9/4r4/4g4/4K4 b - 1").unwrap();
+    assert!(!mated_pos.is_in_check(mated_pos.side_to_move.opposite()));
+    assert!(MoveGenerator::generate_legal_moves(&mut mated_pos).is_empty());
+    assert_eq!(
+        engine.search_fixed_nodes_outcome(&mut mated_pos, 500),
+        SearchOutcome::NoLegalMoves
+    );
+}
+
+#[test]
+fn structured_nmp_preserves_halfkp_bit_exact_1mib_stack_mates_and_stop_abort() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use tabula_shogi::eval::{EvalMode, HalfKPEvaluator};
+    use tabula_shogi::search::{SearchOutcome, TimeControl};
+
+    // 1. HalfKP 差分アキュムレータ bit-exact（debug_assertions）+ Linux 1 MiB スタック完走 +
+    //    連続探索（Warm TT 経由での TT 静的評価キャッシュ再利用・境界精緻化＋深さ 5〜6 NMP 稼働）
+    let mut eval_inst = HalfKPEvaluator::new();
+    for (i, w) in eval_inst.output_weights.iter_mut().enumerate() {
+        let v = ((i as i32 * 53 + 29) % 101) - 50;
+        *w = if v == 0 { 11 } else { (v * 6) as i16 };
+    }
+    eval_inst.output_bias = 140;
+    let eval = Arc::new(eval_inst);
+
+    let handle = std::thread::Builder::new()
+        .name("structured-nmp-1mib-stack".to_string())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let mut engine = SearchEngine::new(8)
+                .with_eval_mode(EvalMode::HalfKP(eval))
+                .with_use_book(false);
+            for (label, sfen, depth) in [
+                ("midgame-hand", SFEN_MIDGAME_HAND, 5u8),
+                ("tactical-promo", SFEN_TACTICAL_PROMO, 5u8),
+            ] {
+                let mut pos = Position::from_sfen(sfen).unwrap_or_else(|e| panic!("{label}: {e}"));
+                let before = pos.to_sfen();
+                let legal = MoveGenerator::generate_legal_moves(&mut pos);
+                // 2 回連続探索で Warm TT（TT static_eval キャッシュ＋TT 境界精緻化）も通す
+                let first = search_depth_bounded(&mut engine, &mut pos, depth, 20_000);
+                let second = search_depth_bounded(&mut engine, &mut pos, depth, 20_000);
+                assert_eq!(pos.to_sfen(), before, "{label}: position must be restored");
+                assert!(engine.nodes() > 0, "{label}: search must visit nodes");
+                for out in [first, second] {
+                    let bm = out
+                        .best_move()
+                        .unwrap_or_else(|| panic!("{label}: must return a legal move"));
+                    assert!(
+                        legal.contains(&bm),
+                        "{label}: returned move {} is illegal",
+                        bm.to_usi()
+                    );
+                }
+            }
+        })
+        .expect("must spawn 1 MiB stack thread");
+    handle
+        .join()
+        .expect("structured NMP HalfKP search must complete cleanly on 1 MiB stack");
+
+    // 2. 深さ 5（ply >= 1 で R = 3 + depth / 6 NMP が稼働）での途中中断でも完了深さ・最善手・ルート TT が無傷
+    let mut pos = Position::from_sfen(SFEN_MIDGAME_HAND).unwrap();
+    let before = pos.to_sfen();
+    let mut ref_engine = SearchEngine::new(8).with_use_book(false);
+    let ref_d4 = search_depth(&mut ref_engine, &mut pos, 4);
+    assert!(matches!(ref_d4, SearchOutcome::Completed { depth: 4, .. }));
+    let d4_nodes = ref_engine.nodes();
+
+    let mut abort_engine = SearchEngine::new(8).with_use_book(false);
+    let aborted = search_depth_bounded(&mut abort_engine, &mut pos, 6, d4_nodes + 32);
+    assert_eq!(pos.to_sfen(), before);
+    assert!(matches!(
+        aborted,
+        SearchOutcome::Aborted {
+            completed_depth: 4,
+            ..
+        }
+    ));
+    assert_eq!(aborted.best_move(), ref_d4.best_move());
+    assert_eq!(aborted.score(), ref_d4.score());
+    let root_tt = abort_engine
+        .tt
+        .probe(pos.hash)
+        .expect("completed depth 4 TT entry must stay intact on depth 5 abort");
+    assert_eq!(root_tt.depth, 4);
+    assert_eq!(root_tt.node_type, NodeType::Exact);
+    assert_eq!(root_tt.score, ref_d4.score());
+    assert_eq!(root_tt.best_move, ref_d4.best_move());
+
+    // 3. pre-set stop_flag は即座に中断し盤面・TT を汚染しない
+    let mut stop_engine = SearchEngine::new(2).with_use_book(false);
+    let pre_stopped = Arc::new(AtomicBool::new(true));
+    let stop_out = stop_engine.search_with_events(
+        &mut pos,
+        &TimeControl {
+            depth: Some(6),
+            ..Default::default()
+        },
+        pre_stopped,
+        |_| {},
+    );
+    assert!(matches!(
+        stop_out,
+        SearchOutcome::Aborted {
+            completed_depth: 0,
+            ..
+        }
+    ));
+    assert_eq!(pos.to_sfen(), before);
+    assert!(stop_engine.tt.probe(pos.hash).is_none());
+
+    // 4. 構造化 NMP 稼働深さ (depth >= 4) の純 αβ でも短手数詰み（1 手詰め 27_999・3 手詰め 27_997）を厳密手数で発見
+    let mut mate_engine = SearchEngine::new(4).with_use_book(false);
+    let mut mate1_pos = Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 30").unwrap();
+    let mate1_out = search_depth(&mut mate_engine, &mut mate1_pos, 4);
+    assert_eq!(mate1_out.best_move().unwrap().to_usi(), "G*5b");
+    assert_eq!(
+        mate1_out.score(),
+        27_999,
+        "1-ply mate must score exact 27_999 under structured NMP, got {mate1_out:?}"
+    );
+
+    mate_engine.clear();
+    let mut mate3_pos = Position::from_sfen("7sk/9/7PP/9/9/9/9/9/4K4 b 2G 1").unwrap();
+    let mate3_out = search_depth(&mut mate_engine, &mut mate3_pos, 4);
+    assert_eq!(
+        mate3_out.score(),
+        27_997,
+        "3-ply mate must score exact 27_997 under structured NMP, got {mate3_out:?}"
+    );
+}
+
+#[test]
+fn geometric_aspiration_preserves_abort_tt_pv_fischer_mates_halfkp_and_1mib_stack() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tabula_shogi::eval::{EvalMode, HalfKPEvaluator};
+    use tabula_shogi::search::{SearchEvent, SearchOutcome, TimeControl};
+
+    // 1. depth >= 4 Aspiration 再探索途中のノード上限中断で完了深さ・最善手・スコア・ルート TT が無傷、
+    //    かつ SearchEvent::Iteration が完了深さごとに重複なく 1 回ずつ通知されること
+    let mut pos = Position::from_sfen(SFEN_TACTICAL_PROMO).unwrap();
+    let before = pos.to_sfen();
+    let mut ref_engine = SearchEngine::new(8).with_use_book(false);
+    let mut ref_depths = Vec::new();
+    let ref_d4 = ref_engine.search_with_events(
+        &mut pos,
+        &TimeControl {
+            depth: Some(4),
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        |ev| {
+            if let SearchEvent::Iteration(info) = ev {
+                ref_depths.push(info.depth);
+            }
+        },
+    );
+    assert!(matches!(ref_d4, SearchOutcome::Completed { depth: 4, .. }));
+    assert_eq!(ref_depths, vec![1, 2, 3, 4]);
+    let d4_nodes = ref_engine.nodes();
+
+    let mut abort_engine = SearchEngine::new(8).with_use_book(false);
+    let mut abort_depths = Vec::new();
+    let aborted = abort_engine.search_with_events(
+        &mut pos,
+        &TimeControl {
+            depth: Some(6),
+            nodes: Some(d4_nodes + 48),
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        |ev| {
+            if let SearchEvent::Iteration(info) = ev {
+                abort_depths.push(info.depth);
+            }
+        },
+    );
+    assert_eq!(pos.to_sfen(), before);
+    assert!(matches!(
+        aborted,
+        SearchOutcome::Aborted {
+            completed_depth: 4,
+            ..
+        }
+    ));
+    assert_eq!(abort_depths, vec![1, 2, 3, 4]);
+    assert_eq!(aborted.best_move(), ref_d4.best_move());
+    assert_eq!(aborted.score(), ref_d4.score());
+    let root_tt = abort_engine
+        .tt
+        .probe(pos.hash)
+        .expect("completed depth 4 TT entry must stay intact on depth 5 aspiration abort");
+    assert_eq!(root_tt.depth, 4);
+    assert_eq!(root_tt.node_type, NodeType::Exact);
+    assert_eq!(root_tt.score, ref_d4.score());
+    assert_eq!(root_tt.best_move, ref_d4.best_move());
+
+    // 2. depth=4 完了直後に stop_flag が立った場合は depth=5 に進まず完了済み depth=4 を保持すること
+    let mut stop_engine = SearchEngine::new(8).with_use_book(false);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_cb = Arc::clone(&stop_flag);
+    let mut stop_depths = Vec::new();
+    let stopped = stop_engine.search_with_events(
+        &mut pos,
+        &TimeControl {
+            depth: Some(6),
+            ..Default::default()
+        },
+        stop_flag,
+        |ev| {
+            if let SearchEvent::Iteration(info) = ev {
+                stop_depths.push(info.depth);
+                if info.depth == 4 {
+                    stop_cb.store(true, Ordering::Relaxed);
+                }
+            }
+        },
+    );
+    assert_eq!(pos.to_sfen(), before);
+    assert_eq!(stop_depths, vec![1, 2, 3, 4]);
+    assert!(matches!(stopped, SearchOutcome::Completed { depth: 4, .. }));
+    assert_eq!(stopped.best_move(), ref_d4.best_move());
+    assert_eq!(stopped.score(), ref_d4.score());
+
+    // 3. 短時間 Fischer（大きな加算付き残り極小時間）および短秒読みで再探索が時間予算を超過せず、
+    //    PV 単調出力・合法手・ルート TT 整合性を維持すること
+    let legal = MoveGenerator::generate_legal_moves(&mut pos);
+    for (label, tc) in [
+        (
+            "tight-fischer",
+            TimeControl {
+                btime: Some(30),
+                wtime: Some(5_000),
+                binc: Some(500),
+                winc: Some(500),
+                ..Default::default()
+            },
+        ),
+        (
+            "tight-byoyomi",
+            TimeControl {
+                byoyomi: Some(30),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mut timed_engine = SearchEngine::new(4).with_use_book(false);
+        let mut depths = Vec::new();
+        let out = timed_engine.search_with_events(
+            &mut pos,
+            &tc,
+            Arc::new(AtomicBool::new(false)),
+            |ev| {
+                if let SearchEvent::Iteration(info) = ev {
+                    depths.push(info.depth);
+                }
+            },
+        );
+        assert_eq!(pos.to_sfen(), before, "{label}: position must be restored");
+        let bm = out
+            .best_move()
+            .unwrap_or_else(|| panic!("{label}: must return a legal move"));
+        assert!(legal.contains(&bm), "{label}: returned illegal move");
+        let expected_depths: Vec<u8> = (1..=out.completed_depth()).collect();
+        assert_eq!(
+            depths, expected_depths,
+            "{label}: PV events must be emitted once per completed depth without duplicates"
+        );
+        if out.completed_depth() > 0 {
+            let tt = timed_engine
+                .tt
+                .probe(pos.hash)
+                .unwrap_or_else(|| panic!("{label}: root TT must contain completed depth"));
+            assert_eq!(tt.depth, out.completed_depth());
+            assert_eq!(tt.node_type, NodeType::Exact);
+            assert_eq!(tt.best_move, out.best_move());
+        }
+    }
+
+    // 4. 詰み域遷移（depth >= 4 で非詰み→詰みへ入るケースを含む）で無限ループせず厳密詰みスコアを返すこと
+    let mut mate_engine = SearchEngine::new(4).with_use_book(false);
+    let mut mate1_pos = Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 30").unwrap();
+    let mate1_out = search_depth(&mut mate_engine, &mut mate1_pos, 5);
+    assert_eq!(mate1_out.best_move().unwrap().to_usi(), "G*5b");
+    assert_eq!(mate1_out.score(), 27_999);
+
+    mate_engine.clear();
+    let mut mate3_pos = Position::from_sfen("7sk/9/7PP/9/9/9/9/9/4K4 b 2G 1").unwrap();
+    let mate3_out = search_depth(&mut mate_engine, &mut mate3_pos, 5);
+    assert_eq!(mate3_out.score(), 27_997);
+
+    // 6 手必敗（depth 1..3 は通常評価→depth 4 の Aspiration Window から詰み域 -27_994 へ遷移し即座に全開収束）
+    mate_engine.clear();
+    let mut forced_loss_pos = Position::from_sfen("4k4/9/9/9/9/9/4P2pp/9/7GK b 2g 1").unwrap();
+    assert!(!forced_loss_pos.is_in_check(forced_loss_pos.side_to_move.opposite()));
+    let forced_loss_legal = MoveGenerator::generate_legal_moves(&mut forced_loss_pos);
+    assert!(!forced_loss_legal.is_empty());
+    let mut loss_scores = Vec::new();
+    let loss_out = mate_engine.search_with_events(
+        &mut forced_loss_pos,
+        &TimeControl {
+            depth: Some(5),
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        |ev| {
+            if let SearchEvent::Iteration(info) = ev {
+                loss_scores.push((info.depth, info.score));
+            }
+        },
+    );
+    assert_eq!(loss_out.score(), -27_994);
+    let mate_depth = loss_scores
+        .iter()
+        .find_map(|&(d, s)| (s == -27_994).then_some(d))
+        .unwrap_or_else(|| panic!("must reach exact -27_994 within depth 5: {loss_scores:?}"));
+    assert!(
+        mate_depth >= 4,
+        "forced loss must transition into mate at aspiration depth >= 4: {loss_scores:?}"
+    );
+    let pre_mate_depth = mate_depth - 1;
+    assert!(
+        loss_scores
+            .iter()
+            .any(|&(d, s)| d == pre_mate_depth && s.abs() < 27_800),
+        "depth {pre_mate_depth} must still be non-mate before depth {mate_depth} aspiration mate transition: {loss_scores:?}"
+    );
+    assert!(forced_loss_legal.contains(&loss_out.best_move().unwrap()));
+
+    // 4b. mate_depth (>= 4) の Aspiration fail-low → 段階拡張再探索の中盤でノード上限中断した場合も
+    //     完了済み pre_mate_depth の結果・ルート TT・PV 単調性が保持されること
+    let loss_before = forced_loss_pos.to_sfen();
+    let mut loss_ref_pre = SearchEngine::new(4).with_use_book(false);
+    let loss_pre = search_depth(&mut loss_ref_pre, &mut forced_loss_pos, pre_mate_depth);
+    assert!(matches!(loss_pre, SearchOutcome::Completed { depth, .. } if depth == pre_mate_depth));
+    let loss_pre_nodes = loss_ref_pre.nodes();
+    let mut loss_ref_mate = SearchEngine::new(4).with_use_book(false);
+    let loss_mate = search_depth(&mut loss_ref_mate, &mut forced_loss_pos, mate_depth);
+    assert_eq!(loss_mate.score(), -27_994);
+    let loss_mate_nodes = loss_ref_mate.nodes();
+    assert!(loss_mate_nodes > loss_pre_nodes + 100);
+
+    // mate_depth の初回狭窓失敗後の再探索途中で中断
+    let mid_research_budget = loss_pre_nodes + (loss_mate_nodes - loss_pre_nodes) * 3 / 4;
+    let mut loss_abort_engine = SearchEngine::new(4).with_use_book(false);
+    let mut loss_abort_depths = Vec::new();
+    let loss_aborted = loss_abort_engine.search_with_events(
+        &mut forced_loss_pos,
+        &TimeControl {
+            depth: Some(mate_depth + 1),
+            nodes: Some(mid_research_budget),
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        |ev| {
+            if let SearchEvent::Iteration(info) = ev {
+                loss_abort_depths.push(info.depth);
+            }
+        },
+    );
+    assert_eq!(forced_loss_pos.to_sfen(), loss_before);
+    assert!(matches!(
+        loss_aborted,
+        SearchOutcome::Aborted {
+            completed_depth,
+            ..
+        } if completed_depth == pre_mate_depth
+    ));
+    let expected_pre_depths: Vec<u8> = (1..=pre_mate_depth).collect();
+    assert_eq!(loss_abort_depths, expected_pre_depths);
+    assert_eq!(loss_aborted.best_move(), loss_pre.best_move());
+    assert_eq!(loss_aborted.score(), loss_pre.score());
+    let loss_tt = loss_abort_engine
+        .tt
+        .probe(forced_loss_pos.hash)
+        .expect("completed pre-mate TT entry must remain intact during aspiration re-search abort");
+    assert_eq!(loss_tt.depth, pre_mate_depth);
+    assert_eq!(loss_tt.node_type, NodeType::Exact);
+    assert_eq!(loss_tt.score, loss_pre.score());
+    assert_eq!(loss_tt.best_move, loss_pre.best_move());
+
+    // 5. HalfKP 差分アキュムレータ bit-exact（debug_assertions）+ Linux 1 MiB スタック完走（depth >= 5 幾何倍拡 Aspiration 稼働）
+    let mut eval_inst = HalfKPEvaluator::new();
+    for (i, w) in eval_inst.output_weights.iter_mut().enumerate() {
+        let v = ((i as i32 * 59 + 31) % 101) - 50;
+        *w = if v == 0 { 13 } else { (v * 6) as i16 };
+    }
+    eval_inst.output_bias = -95;
+    let eval = Arc::new(eval_inst);
+
+    let handle = std::thread::Builder::new()
+        .name("aspiration-1mib-stack".to_string())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let mut engine = SearchEngine::new(8)
+                .with_eval_mode(EvalMode::HalfKP(eval))
+                .with_use_book(false);
+            for (label, sfen, depth) in [
+                ("midgame-hand", SFEN_MIDGAME_HAND, 5u8),
+                ("tactical-promo", SFEN_TACTICAL_PROMO, 5u8),
+            ] {
+                let mut p = Position::from_sfen(sfen).unwrap_or_else(|e| panic!("{label}: {e}"));
+                let sfen_before = p.to_sfen();
+                let legal_moves = MoveGenerator::generate_legal_moves(&mut p);
+                let out = search_depth_bounded(&mut engine, &mut p, depth, 25_000);
+                assert_eq!(
+                    p.to_sfen(),
+                    sfen_before,
+                    "{label}: position must be restored"
+                );
+                assert!(engine.nodes() > 0, "{label}: search must visit nodes");
+                let bm = out
+                    .best_move()
+                    .unwrap_or_else(|| panic!("{label}: must return a legal move"));
+                assert!(legal_moves.contains(&bm), "{label}: illegal move returned");
+            }
+        })
+        .expect("must spawn 1 MiB stack thread");
+    handle
+        .join()
+        .expect("geometric aspiration HalfKP search must complete cleanly on 1 MiB stack");
+}

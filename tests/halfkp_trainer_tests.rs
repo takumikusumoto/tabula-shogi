@@ -331,14 +331,16 @@ fn test_halfkp_session_validation_guards() {
 
 #[test]
 fn test_halfkp_session_hidden_activation_telemetry_detects_dormant_and_saturated_neurons() {
-    use tabula_shogi::eval::halfkp::{HALFKP_FEATURE_SCALE, HALFKP_HIDDEN_SIZE, HALFKP_INPUT_SIZE};
+    use tabula_shogi::eval::halfkp::{
+        HALFKP_FEATURE_SCALE, HALFKP_HIDDEN_SIZE, HALFKP_INPUT_SIZE, HalfKPFeatureRow,
+    };
 
     // Build a deterministic evaluator with zero feature weights and controlled biases:
     // - 0..32: strongly negative -> always 0 (dormant) on both mover & opponent halves (64 neurons)
     // - 32..64: strongly positive -> always 64 (upper-saturated) on both halves (64 neurons)
     // - 64..128: active midpoint 32.0 -> neither dormant nor upper-saturated (128 neurons)
     let mut eval = HalfKPEvaluator {
-        feature_weights: vec![[0i16; HALFKP_HIDDEN_SIZE]; HALFKP_INPUT_SIZE],
+        feature_weights: vec![HalfKPFeatureRow::ZERO; HALFKP_INPUT_SIZE],
         feature_biases: [(32 * HALFKP_FEATURE_SCALE) as i16; HALFKP_HIDDEN_SIZE],
         output_weights: [0i16; HALFKP_HIDDEN_SIZE * 2],
         output_bias: 0,

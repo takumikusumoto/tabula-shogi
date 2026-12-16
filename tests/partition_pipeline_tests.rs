@@ -25,6 +25,7 @@ fn test_partitioned_selfplay_generation_and_resume() {
             num_games: 2,
             threads: 2,
             depth: 1, // 高速実行
+            nodes: None,
             random_opening_plies: 2,
             max_plies: 20,
             resign_threshold: -1000,
@@ -245,6 +246,7 @@ fn test_partitioned_selfplay_resume_config_mismatch_invalidation() {
             num_games: 2,
             threads: 1,
             depth: 1,
+            nodes: None,
             random_opening_plies: 2,
             max_plies: 20,
             resign_threshold: -1000,

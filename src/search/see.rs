@@ -77,14 +77,7 @@ impl SEE {
         let to_sq = mv.to();
         let target_piece = match pos.board[to_sq.index()] {
             Some(p) => p,
-            None => {
-                // 駒取りでない場合
-                return if mv.is_promote() {
-                    PROMOTION_SEE_VALUE // 成りのみ
-                } else {
-                    0
-                };
-            }
+            None => return 0,
         };
 
         // 駒打ちで取ることはできない（将棋のルール上）

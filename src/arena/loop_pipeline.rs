@@ -13,7 +13,7 @@ use crate::selfplay::dataset::{
 };
 use crate::selfplay::{
     DEFAULT_RELABEL_MAX_NODES, RELABEL_MAX_ABS_EVAL_CP, RelabelConfig, SelfPlayConfig,
-    SelfPlayManager, relabel_deep_with_config,
+    SelfPlayManager, next_cli_arg, parse_cli_arg, relabel_deep_with_config, split_cli_flag,
 };
 use std::io::ErrorKind;
 use std::sync::Arc;
@@ -43,6 +43,7 @@ pub struct LoopArenaParams {
     pub max_eval_pairs: Option<usize>,
     pub threads: usize,
     pub depth: u8,
+    pub selfplay_nodes: Option<u64>,
     pub arena_depth: Option<u8>,
     pub arena_tt_mb: usize,
     pub sprt_elo0: f64,
@@ -57,6 +58,7 @@ impl Default for LoopArenaParams {
             max_eval_pairs: None,
             threads: 2,
             depth: 2,
+            selfplay_nodes: None,
             arena_depth: None,
             arena_tt_mb: DEFAULT_ARENA_TT_MB,
             sprt_elo0: DEFAULT_SPRT_ELO0,
@@ -153,6 +155,9 @@ impl LoopConfig {
         }
         if self.arena.depth == 0 {
             return Err("Invalid --depth: 0 (must be >= 1)".to_string());
+        }
+        if self.arena.selfplay_nodes == Some(0) {
+            return Err("Invalid --selfplay-nodes: 0 (must be >= 1)".to_string());
         }
         if self.arena.arena_depth == Some(0) {
             return Err("Invalid --arena-depth: 0 (must be >= 1)".to_string());
@@ -260,7 +265,9 @@ OPTIONS:
     -p, --eval-pairs <N>          Evaluation game pairs per generation [default: 15]
         --max-eval-pairs <N>      Max arena pairs including overtime [default: 3 * eval-pairs]
     -t, --threads <T>             Worker threads [default: 2]
-    -d, --depth <D>               Self-play search depth [default: 2]
+    -d, --depth <D>               Self-play search depth (and opening temperature-sampling depth) [default: 2]
+        --selfplay-nodes <N>      Fixed node budget per post-opening deterministic self-play move;
+                                  opening temperature-sampling plies remain on shallow fixed-depth (--depth) [default: off]
         --arena-depth <D>         Arena match search depth [default: same as --depth]
         --arena-tt-mb <MB>        Arena transposition table size in MiB [default: 16]
         --sprt-elo0 <FLOAT>       SPRT H0 Elo bound [default: 0.0]
@@ -286,24 +293,6 @@ OPTIONS:
 "#
 }
 
-fn next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
-    if *idx + 1 >= args.len() {
-        return Err(format!("Missing value for '{flag}'"));
-    }
-    *idx += 1;
-    Ok(args[*idx].as_str())
-}
-
-fn parse_arg<T: std::str::FromStr>(
-    args: &[String],
-    idx: &mut usize,
-    flag: &str,
-) -> Result<T, String> {
-    let raw = next_arg(args, idx, flag)?;
-    raw.parse::<T>()
-        .map_err(|_| format!("Invalid value for '{flag}': '{raw}'"))
-}
-
 /// Strictly parses and validates `tabula-shogi loop` CLI arguments without warning fallbacks.
 pub fn parse_loop_cli_args(args: &[String]) -> Result<LoopCliAction, String> {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
@@ -313,88 +302,98 @@ pub fn parse_loop_cli_args(args: &[String]) -> Result<LoopCliAction, String> {
     let mut config = LoopConfig::default();
     let mut i = 0usize;
     while i < args.len() {
-        let flag = args[i].as_str();
+        let (flag, inline_val) = split_cli_flag(args[i].as_str());
         match flag {
             "--iterations" | "-i" => {
-                config.iterations = parse_arg(args, &mut i, flag)?;
+                config.iterations = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--games" | "-g" => {
-                config.games_per_iteration = parse_arg(args, &mut i, flag)?;
+                config.games_per_iteration = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--eval-pairs" | "-p" => {
-                config.arena.eval_pairs = parse_arg(args, &mut i, flag)?;
+                config.arena.eval_pairs = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--max-eval-pairs" => {
-                config.arena.max_eval_pairs = Some(parse_arg(args, &mut i, flag)?);
+                config.arena.max_eval_pairs = Some(parse_cli_arg(args, &mut i, flag, inline_val)?);
             }
             "--threads" | "-t" => {
-                config.arena.threads = parse_arg(args, &mut i, flag)?;
+                config.arena.threads = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--depth" | "-d" => {
-                config.arena.depth = parse_arg(args, &mut i, flag)?;
+                config.arena.depth = parse_cli_arg(args, &mut i, flag, inline_val)?;
+            }
+            "--selfplay-nodes" => {
+                config.arena.selfplay_nodes = Some(parse_cli_arg(args, &mut i, flag, inline_val)?);
             }
             "--arena-depth" => {
-                config.arena.arena_depth = Some(parse_arg(args, &mut i, flag)?);
+                config.arena.arena_depth = Some(parse_cli_arg(args, &mut i, flag, inline_val)?);
             }
             "--arena-tt-mb" => {
-                config.arena.arena_tt_mb = parse_arg(args, &mut i, flag)?;
+                config.arena.arena_tt_mb = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--sprt-elo0" => {
-                config.arena.sprt_elo0 = parse_arg(args, &mut i, flag)?;
+                config.arena.sprt_elo0 = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--sprt-elo1" => {
-                config.arena.sprt_elo1 = parse_arg(args, &mut i, flag)?;
+                config.arena.sprt_elo1 = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--min-games" => {
-                config.arena.min_promotion_games = parse_arg(args, &mut i, flag)?;
+                config.arena.min_promotion_games = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--epochs" | "-e" => {
-                config.training.epochs = parse_arg(args, &mut i, flag)?;
+                config.training.epochs = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--lr" => {
-                config.training.lr = parse_arg(args, &mut i, flag)?;
+                config.training.lr = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--batch-size" | "-b" => {
-                config.training.batch_size = parse_arg(args, &mut i, flag)?;
+                config.training.batch_size = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--relabel-count" => {
-                config.training.relabel_count = parse_arg(args, &mut i, flag)?;
+                config.training.relabel_count = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--relabel-depth" => {
-                config.training.relabel_depth = Some(parse_arg(args, &mut i, flag)?);
+                config.training.relabel_depth =
+                    Some(parse_cli_arg(args, &mut i, flag, inline_val)?);
             }
             "--relabel-max-nodes" => {
-                config.training.relabel_max_nodes = parse_arg(args, &mut i, flag)?;
+                config.training.relabel_max_nodes = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--max-dataset-samples" => {
-                config.training.max_dataset_samples = parse_arg(args, &mut i, flag)?;
+                config.training.max_dataset_samples =
+                    parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--teacher-weight" => {
-                config.training.teacher_weight = parse_arg(args, &mut i, flag)?;
+                config.training.teacher_weight = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
             "--data" => {
-                config.paths.data_path = next_arg(args, &mut i, flag)?.to_string();
+                config.paths.data_path = next_cli_arg(args, &mut i, flag, inline_val)?.to_string();
             }
             "--deep-data" => {
-                config.paths.deep_data_path = next_arg(args, &mut i, flag)?.to_string();
+                config.paths.deep_data_path =
+                    next_cli_arg(args, &mut i, flag, inline_val)?.to_string();
             }
             "--best" => {
-                config.paths.best_model_path = next_arg(args, &mut i, flag)?.to_string();
+                config.paths.best_model_path =
+                    next_cli_arg(args, &mut i, flag, inline_val)?.to_string();
             }
             "--candidate" => {
-                config.paths.candidate_model_path = next_arg(args, &mut i, flag)?.to_string();
+                config.paths.candidate_model_path =
+                    next_cli_arg(args, &mut i, flag, inline_val)?.to_string();
             }
             "--candidate-ckpt" => {
-                config.paths.candidate_ckpt_path = next_arg(args, &mut i, flag)?.to_string();
+                config.paths.candidate_ckpt_path =
+                    next_cli_arg(args, &mut i, flag, inline_val)?.to_string();
             }
             "--summary" => {
-                config.paths.summary_path = next_arg(args, &mut i, flag)?.to_string();
+                config.paths.summary_path =
+                    next_cli_arg(args, &mut i, flag, inline_val)?.to_string();
             }
             "--start-iter" => {
-                config.start_iteration = Some(parse_arg(args, &mut i, flag)?);
+                config.start_iteration = Some(parse_cli_arg(args, &mut i, flag, inline_val)?);
             }
             "--state" => {
-                config.paths.state_path = next_arg(args, &mut i, flag)?.to_string();
+                config.paths.state_path = next_cli_arg(args, &mut i, flag, inline_val)?.to_string();
             }
             other => {
                 return Err(format!(
@@ -448,10 +447,15 @@ impl SelfImprovementLoop {
             config.arena.eval_pairs.saturating_mul(2),
             effective_max_eval_pairs.saturating_mul(2)
         );
+        let selfplay_nodes_desc = config
+            .arena
+            .selfplay_nodes
+            .map_or_else(|| "off (fixed-depth)".to_string(), |n| n.to_string());
         println!(
-            "Threads: {}, SelfPlayDepth: {}, ArenaDepth: {}, ArenaTT: {} MiB, SPRT: [{:.1}, {:.1}]",
+            "Threads: {}, SelfPlayDepth: {}, SelfPlayNodes: {}, ArenaDepth: {}, ArenaTT: {} MiB, SPRT: [{:.1}, {:.1}]",
             config.arena.threads,
             config.arena.depth,
+            selfplay_nodes_desc,
             effective_arena_depth,
             config.arena.arena_tt_mb,
             config.arena.sprt_elo0,
@@ -715,6 +719,7 @@ impl SelfImprovementLoop {
             num_games,
             threads: arena.threads,
             depth: arena.depth,
+            nodes: arena.selfplay_nodes,
             data_output: Some(data_path.to_string()),
             eval_mode,
             seed,
