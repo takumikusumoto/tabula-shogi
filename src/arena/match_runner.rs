@@ -5,9 +5,10 @@ use super::sprt::{
 use crate::board::Position;
 use crate::eval::EvalMode;
 use crate::movegen::MoveGenerator;
-use crate::search::SearchEngine;
+use crate::search::{SearchEngine, SearchOutcome};
 use crate::selfplay::game::{SimpleRng, with_default_max_nodes};
 use crate::types::Color;
+use std::io::{self, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -16,6 +17,9 @@ use std::thread;
 /// against pathological qsearch / check-extension explosions on immature evaluators.
 /// Normal `depth=3..4` searches use ~1k-25k nodes, so `200_000` is transparent to typical moves.
 pub const DEFAULT_ARENA_MAX_NODES: u64 = 200_000;
+
+/// Default minimum Candidate win rate required to trigger incremental SPRT overtime.
+pub const DEFAULT_OVERTIME_MIN_WIN_RATE: f64 = 0.52;
 
 pub struct MatchConfig {
     pub name_a: String,
@@ -85,7 +89,7 @@ impl OvertimePolicy {
     /// 自律ループ標準の動的延長ポリシー（勝率 52% 以上で `base_pairs` ずつ最大 3 倍まで延長）
     pub fn standard(base_pairs: usize) -> Self {
         Self {
-            min_win_rate: 0.52,
+            min_win_rate: DEFAULT_OVERTIME_MIN_WIN_RATE,
             step_pairs: base_pairs,
             max_pairs: base_pairs.saturating_mul(3),
         }
@@ -219,6 +223,7 @@ impl MatchRunner {
             );
         }
         println!("--------------------------------------");
+        let is_tty = io::stdout().is_terminal();
 
         thread::scope(|s| {
             for _thread_id in 0..num_threads {
@@ -310,17 +315,48 @@ impl MatchRunner {
                             let cur_dr = draws_total.load(Ordering::Relaxed);
                             let cur_tot = cur_wa + cur_wb + cur_dr;
                             let wr = win_rate(cur_wa, cur_wb, cur_dr) * 100.0;
-                            print!(
-                                "\r[Progress] Pair {}/{} ({} games) | {}: {} | {}: {} | Draw: {} | WinRate: {:.1}%",
-                                fin, pairs_total, cur_tot, config.name_a, cur_wa, config.name_b, cur_wb, cur_dr, wr
-                            );
+                            let mut out = io::stdout().lock();
+                            if is_tty {
+                                let _ = write!(
+                                    out,
+                                    "\r[Progress] Pair {}/{} ({} games) | {}: {} | {}: {} | Draw: {} | WinRate: {:.1}%",
+                                    fin,
+                                    pairs_total,
+                                    cur_tot,
+                                    config.name_a,
+                                    cur_wa,
+                                    config.name_b,
+                                    cur_wb,
+                                    cur_dr,
+                                    wr
+                                );
+                            } else {
+                                let _ = writeln!(
+                                    out,
+                                    "[Progress] Pair {}/{} ({} games) | {}: {} | {}: {} | Draw: {} | WinRate: {:.1}%",
+                                    fin,
+                                    pairs_total,
+                                    cur_tot,
+                                    config.name_a,
+                                    cur_wa,
+                                    config.name_b,
+                                    cur_wb,
+                                    cur_dr,
+                                    wr
+                                );
+                            }
+                            let _ = out.flush();
                         }
                     }
                 });
             }
         });
 
-        println!();
+        if is_tty {
+            let mut out = io::stdout().lock();
+            let _ = writeln!(out);
+            let _ = out.flush();
+        }
         println!("--------------------------------------");
 
         let wins_a = wins_a_total.load(Ordering::Relaxed);
@@ -431,32 +467,47 @@ impl MatchRunner {
     ) -> Option<Color> {
         let mut plies = 0;
 
-        while plies < max_plies {
+        loop {
+            // 1. 4回千日手判定（引き分け）
             if pos.repetition_count() >= 4 {
-                return None; // 千日手引き分け
+                return None;
             }
 
+            // 2. 詰み判定（合法手なし = 詰み負け; 規定最終手での詰みは最大手数引き分けに優先）
             let turn = pos.side_to_move;
-            let (best_mv, score) = match turn {
-                Color::Black => engine_black.search_fixed_depth(pos, depth),
-                Color::White => engine_white.search_fixed_depth(pos, depth),
-            };
+            if MoveGenerator::generate_legal_moves(pos).is_empty() {
+                return Some(turn.opposite());
+            }
 
-            let mv = match best_mv {
+            // 3. 最大手数到達判定（規定手数超過後の宣言は不可 = 最大手数引き分け）
+            if plies >= max_plies {
+                return None;
+            }
+
+            // 4. 入玉宣言勝ち（SearchOutcome::DeclarationWin）および探索
+            let outcome = match turn {
+                Color::Black => engine_black.search_fixed_depth_outcome(pos, depth),
+                Color::White => engine_white.search_fixed_depth_outcome(pos, depth),
+            };
+            match outcome {
+                SearchOutcome::DeclarationWin => return Some(turn),
+                SearchOutcome::NoLegalMoves => return Some(turn.opposite()),
+                _ => {}
+            }
+
+            let mv = match outcome.best_move() {
                 Some(m) => m,
                 None => return Some(turn.opposite()), // 合法手なし (投了/詰み)
             };
 
             // 投了判定 (詰みスコア または -25,000 点以下)
-            if score <= -25_000 {
+            if outcome.score() <= -25_000 {
                 return Some(turn.opposite());
             }
 
             pos.do_move(mv);
             plies += 1;
         }
-
-        None // 最大手数到達 (引き分け)
     }
 }
 
@@ -504,6 +555,36 @@ mod tests {
 
         let zero_policy = OvertimePolicy::standard(0);
         assert_eq!(zero_policy.next_target_pairs(&promising, 0), None);
+    }
+
+    #[test]
+    fn overtime_policy_respects_configurable_min_win_rate_between_50_and_52_percent() {
+        assert!((DEFAULT_OVERTIME_MIN_WIN_RATE - 0.52).abs() < f64::EPSILON);
+
+        let default_policy = OvertimePolicy::standard(50);
+        assert!((default_policy.min_win_rate - 0.52).abs() < f64::EPSILON);
+
+        let mut relaxed_policy = OvertimePolicy::standard(50);
+        relaxed_policy.min_win_rate = 0.50;
+
+        // 51W / 49L => 51.0% win rate in (0.50, 0.52) with SPRT still Continue
+        let borderline = continue_result(51, 49);
+        assert_eq!(
+            borderline.sprt.as_ref().unwrap().status,
+            SprtStatus::Continue
+        );
+        assert!(borderline.win_rate_a > 0.50 && borderline.win_rate_a < 0.52);
+
+        assert_eq!(
+            default_policy.next_target_pairs(&borderline, 50),
+            None,
+            "default 0.52 floor must not trigger overtime at 51% win rate"
+        );
+        assert_eq!(
+            relaxed_policy.next_target_pairs(&borderline, 50),
+            Some(100),
+            "configured 0.50 floor must trigger overtime at 51% win rate"
+        );
     }
 
     #[test]

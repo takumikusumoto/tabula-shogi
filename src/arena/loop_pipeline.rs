@@ -1,4 +1,6 @@
-use super::match_runner::{MatchConfig, MatchResult, MatchRunner, OvertimePolicy};
+use super::match_runner::{
+    DEFAULT_OVERTIME_MIN_WIN_RATE, MatchConfig, MatchResult, MatchRunner, OvertimePolicy,
+};
 use super::sprt::SprtConfig;
 pub use super::workspace::{GenerationMetrics, LoopStoragePaths};
 use super::workspace::{GenerationSummaryRow, LoopWorkspace};
@@ -48,6 +50,7 @@ pub struct LoopArenaParams {
     pub arena_tt_mb: usize,
     pub sprt_elo0: f64,
     pub sprt_elo1: f64,
+    pub overtime_min_win_rate: f64,
     pub min_promotion_games: usize,
 }
 
@@ -63,6 +66,7 @@ impl Default for LoopArenaParams {
             arena_tt_mb: DEFAULT_ARENA_TT_MB,
             sprt_elo0: DEFAULT_SPRT_ELO0,
             sprt_elo1: DEFAULT_SPRT_ELO1,
+            overtime_min_win_rate: DEFAULT_OVERTIME_MIN_WIN_RATE,
             min_promotion_games: 20,
         }
     }
@@ -79,6 +83,14 @@ impl LoopArenaParams {
         self.max_eval_pairs
             .unwrap_or_else(|| OvertimePolicy::standard(self.eval_pairs).max_pairs)
     }
+
+    /// アリーナ対戦に適用する動的延長ポリシー
+    pub fn overtime_policy(&self) -> OvertimePolicy {
+        let mut overtime = OvertimePolicy::standard(self.eval_pairs);
+        overtime.max_pairs = self.effective_max_eval_pairs();
+        overtime.min_win_rate = self.overtime_min_win_rate;
+        overtime
+    }
 }
 
 /// Candidate 学習・Deep Relabeling・データセット抽出ハイパーパラメータ
@@ -91,6 +103,7 @@ pub struct LoopTrainingParams {
     pub relabel_depth: Option<u8>,
     pub relabel_max_nodes: u64,
     pub max_dataset_samples: usize,
+    pub replay_window: usize,
     pub teacher_weight: f32,
 }
 
@@ -104,6 +117,7 @@ impl Default for LoopTrainingParams {
             relabel_depth: None,
             relabel_max_nodes: DEFAULT_RELABEL_MAX_NODES,
             max_dataset_samples: MAX_DATASET_SAMPLE_LIMIT,
+            replay_window: 0,
             teacher_weight: DISTILLATION_TEACHER_WEIGHT,
         }
     }
@@ -123,6 +137,7 @@ pub struct LoopConfig {
     pub iterations: usize,
     pub start_iteration: Option<usize>,
     pub games_per_iteration: usize,
+    pub bootstrap_only: bool,
     pub arena: LoopArenaParams,
     pub training: LoopTrainingParams,
     pub paths: LoopStoragePaths,
@@ -134,6 +149,7 @@ impl Default for LoopConfig {
             iterations: 3,
             start_iteration: None,
             games_per_iteration: 120,
+            bootstrap_only: false,
             arena: LoopArenaParams::default(),
             training: LoopTrainingParams::default(),
             paths: LoopStoragePaths::default(),
@@ -194,6 +210,15 @@ impl LoopConfig {
                 self.arena.sprt_elo1, self.arena.sprt_elo0
             ));
         }
+        if !self.arena.overtime_min_win_rate.is_finite()
+            || self.arena.overtime_min_win_rate <= 0.0
+            || self.arena.overtime_min_win_rate >= 1.0
+        {
+            return Err(format!(
+                "Invalid --overtime-min-win-rate: {} (must be finite and strictly within (0.0, 1.0))",
+                self.arena.overtime_min_win_rate
+            ));
+        }
         if self.training.epochs == 0 {
             return Err("Invalid --epochs: 0 (must be >= 1)".to_string());
         }
@@ -211,6 +236,12 @@ impl LoopConfig {
         }
         if self.training.relabel_depth == Some(0) {
             return Err("Invalid --relabel-depth: 0 (must be >= 1)".to_string());
+        }
+        if self.arena.selfplay_nodes.is_some() && self.training.relabel_depth.is_none() {
+            return Err(
+                "Invalid configuration: --selfplay-nodes requires explicit --relabel-depth <D> (refusing silent fallback to --depth + 2)"
+                    .to_string(),
+            );
         }
         if self.training.relabel_count > 0 && self.training.relabel_max_nodes == 0 {
             return Err(
@@ -267,20 +298,25 @@ OPTIONS:
     -t, --threads <T>             Worker threads [default: 2]
     -d, --depth <D>               Self-play search depth (and opening temperature-sampling depth) [default: 2]
         --selfplay-nodes <N>      Fixed node budget per post-opening deterministic self-play move;
-                                  opening temperature-sampling plies remain on shallow fixed-depth (--depth) [default: off]
+                                  opening temperature-sampling plies remain on shallow fixed-depth (--depth);
+                                  requires explicit --relabel-depth <D> [default: off]
         --arena-depth <D>         Arena match search depth [default: same as --depth]
         --arena-tt-mb <MB>        Arena transposition table size in MiB [default: 16]
         --sprt-elo0 <FLOAT>       SPRT H0 Elo bound [default: 0.0]
         --sprt-elo1 <FLOAT>       SPRT H1 Elo bound (must satisfy elo1 > elo0) [default: 50.0]
+        --overtime-min-win-rate <FLOAT>
+                                  Min Candidate win rate in (0.0, 1.0) to trigger SPRT overtime [default: 0.52]
         --min-games <N>           Minimum evaluation games for promotion [default: 20]
     -e, --epochs <E>              HalfKP training epochs per generation [default: 3]
         --lr <FLOAT>              Learning rate [default: 0.001]
     -b, --batch-size <N>          Mini-batch size [default: 1024]
         --relabel-count <N>       Positions to Deep Relabel per generation (0 skips) [default: 5000]
-        --relabel-depth <D>       Deep Relabeling search depth [default: depth + 2]
+        --relabel-depth <D>       Deep Relabeling search depth (required with --selfplay-nodes) [default: depth + 2]
         --relabel-max-nodes <N>   Max nodes per position in Deep Relabeling [default: 30000]
         --max-dataset-samples <N> Max blended training positions per generation [default: 100000]
+        --replay-window <N>       Cap sampling to trailing N passing entries per pool (0 = unlimited) [default: 0]
         --teacher-weight <FLOAT>  Search score weight in [0.0, 1.0] [default: 0.8]
+        --bootstrap-only          Run Champion-only self-play & Deep Relabeling only (no training/arena/state writes)
         --data <PATH>             Path to cumulative training dataset [default: data/loop_dataset.tsv]
         --deep-data <PATH>        Path to deep distilled position pool [default: data/deep_dataset.tsv]
         --best <PATH>             Path to Champion Evaluation Model [default: models/best_halfkp.bin]
@@ -337,6 +373,9 @@ pub fn parse_loop_cli_args(args: &[String]) -> Result<LoopCliAction, String> {
             "--sprt-elo1" => {
                 config.arena.sprt_elo1 = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
+            "--overtime-min-win-rate" => {
+                config.arena.overtime_min_win_rate = parse_cli_arg(args, &mut i, flag, inline_val)?;
+            }
             "--min-games" => {
                 config.arena.min_promotion_games = parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
@@ -363,8 +402,17 @@ pub fn parse_loop_cli_args(args: &[String]) -> Result<LoopCliAction, String> {
                 config.training.max_dataset_samples =
                     parse_cli_arg(args, &mut i, flag, inline_val)?;
             }
+            "--replay-window" => {
+                config.training.replay_window = parse_cli_arg(args, &mut i, flag, inline_val)?;
+            }
             "--teacher-weight" => {
                 config.training.teacher_weight = parse_cli_arg(args, &mut i, flag, inline_val)?;
+            }
+            "--bootstrap-only" => {
+                if inline_val.is_some() {
+                    return Err(format!("Flag '{flag}' does not take a value"));
+                }
+                config.bootstrap_only = true;
             }
             "--data" => {
                 config.paths.data_path = next_cli_arg(args, &mut i, flag, inline_val)?.to_string();
@@ -438,6 +486,9 @@ impl SelfImprovementLoop {
 
         println!("============================================================");
         println!("=== TabulaShogi Autonomous Self-Improvement Loop (HalfKP) ===");
+        if config.bootstrap_only {
+            println!("Mode: BootstrapOnly (Champion-only self-play + Deep Relabeling)");
+        }
         println!(
             "Iterations: {}, Games/Iter: {}, EvalPairs: {} (max {}, {}..{} games)",
             config.iterations,
@@ -452,21 +503,28 @@ impl SelfImprovementLoop {
             .selfplay_nodes
             .map_or_else(|| "off (fixed-depth)".to_string(), |n| n.to_string());
         println!(
-            "Threads: {}, SelfPlayDepth: {}, SelfPlayNodes: {}, ArenaDepth: {}, ArenaTT: {} MiB, SPRT: [{:.1}, {:.1}]",
+            "Threads: {}, SelfPlayDepth: {}, SelfPlayNodes: {}, ArenaDepth: {}, ArenaTT: {} MiB, SPRT: [{:.1}, {:.1}], OvertimeMinWR: {:.2}",
             config.arena.threads,
             config.arena.depth,
             selfplay_nodes_desc,
             effective_arena_depth,
             config.arena.arena_tt_mb,
             config.arena.sprt_elo0,
-            config.arena.sprt_elo1
+            config.arena.sprt_elo1,
+            config.arena.overtime_min_win_rate
         );
+        let replay_window_desc = if config.training.replay_window == 0 {
+            "unlimited".to_string()
+        } else {
+            config.training.replay_window.to_string()
+        };
         println!(
-            "Epochs: {}, LR: {}, BatchSize: {}, MaxDatasetSamples: {}, TeacherWeight: {:.2}",
+            "Epochs: {}, LR: {}, BatchSize: {}, MaxDatasetSamples: {}, ReplayWindow: {}, TeacherWeight: {:.2}",
             config.training.epochs,
             config.training.lr,
             config.training.batch_size,
             config.training.max_dataset_samples,
+            replay_window_desc,
             config.training.teacher_weight
         );
         println!(
@@ -498,6 +556,10 @@ impl SelfImprovementLoop {
             "Cumulative Generation Offset: Starting at Gen {}",
             start_gen
         );
+
+        if config.bootstrap_only {
+            return Self::run_bootstrap_only(config, &workspace, &current_best_eval, start_gen);
+        }
 
         for round in 1..=config.iterations {
             let cur_gen = start_gen.checked_add(round - 1).ok_or_else(|| {
@@ -624,6 +686,75 @@ impl SelfImprovementLoop {
         Ok(())
     }
 
+    /// `--bootstrap-only` モード: Champion 単独自己対局と Deep Relabeling のみでプールを初期構築する。
+    /// Candidate 探査・学習・アリーナ・昇格・状態ファイル (`loop_state.txt`, `loop_summary.csv`, モデル/CKPT)
+    /// への書き込みは一切行わない。
+    fn run_bootstrap_only(
+        config: &LoopConfig,
+        workspace: &LoopWorkspace,
+        current_best_eval: &EvalMode,
+        start_gen: usize,
+    ) -> Result<(), String> {
+        let data_path = &workspace.paths().data_path;
+        let gen_start_byte_offset = DatasetHandler::file_byte_len_or_zero(data_path)
+            .map_err(|e| format!("Failed to inspect dataset file '{data_path}': {e}"))
+            .inspect_err(|e| {
+                eprintln!("[Fatal Error] {e}");
+            })?;
+        let gen_seed =
+            0x9E3779B97F4A7C15u64.wrapping_add((start_gen as u64).wrapping_mul(0x517cc1b727220a95));
+
+        println!(
+            "\n--- Bootstrap Step 1: Champion-Only Self-Play ({} Champion games) ---",
+            config.games_per_iteration
+        );
+        Self::run_selfplay_batch(
+            "Champion bootstrap self-play",
+            config.games_per_iteration,
+            0,
+            gen_seed,
+            current_best_eval.clone(),
+            &config.arena,
+            data_path,
+        )
+        .map_err(|e| {
+            let err_msg = format!("[Fatal Error] Bootstrap self-play failed: {e}");
+            eprintln!("{err_msg}");
+            err_msg
+        })?;
+
+        println!("\n--- Bootstrap Step 2: Champion Deep Relabeling ---");
+        let relabelled = match std::fs::symlink_metadata(data_path) {
+            Ok(_) => Self::relabel_generation_slice(
+                workspace,
+                &config.arena,
+                &config.training,
+                gen_seed,
+                gen_start_byte_offset,
+                None,
+                current_best_eval,
+            )
+            .inspect_err(|e| {
+                eprintln!("[Fatal Error] {e}");
+            })?,
+            Err(e) if e.kind() == ErrorKind::NotFound => 0,
+            Err(e) => {
+                let err_msg = format!("Failed to inspect dataset file '{data_path}': {e}");
+                eprintln!("[Fatal Error] {err_msg}");
+                return Err(err_msg);
+            }
+        };
+
+        println!("\n============================================================");
+        println!(
+            "Bootstrap-Only Session Completed! (relabelled: {relabelled}, data: {}, deep_data: {})",
+            workspace.paths().data_path,
+            workspace.paths().deep_data_path
+        );
+        println!("============================================================");
+        Ok(())
+    }
+
     /// Step 1: 自己対局データ生成
     /// - Champion 対局のみを永続 `data_path` へ追記する（教師ラベル品質の純度を維持）
     /// - 未昇格 Candidate による探査対局は一時ファイルへ隔離出力し、Step 2 の Champion
@@ -730,6 +861,132 @@ impl SelfImprovementLoop {
         Ok(())
     }
 
+    /// 当該世代（または Bootstrap バッチ）の追記スライスから一様サンプリングし、
+    /// Champion による Deep Relabeling 結果を `deep_data_path` へ fail-closed 追記する。
+    fn relabel_generation_slice(
+        workspace: &LoopWorkspace,
+        arena: &LoopArenaParams,
+        training: &LoopTrainingParams,
+        gen_seed: u64,
+        gen_start_byte_offset: u64,
+        candidate_explore_path: Option<&str>,
+        current_best_eval: &EvalMode,
+    ) -> Result<usize, String> {
+        let paths = workspace.paths();
+        if training.relabel_count == 0 {
+            println!("IIZ Distillation: skipped (--relabel-count 0)");
+            return Ok(0);
+        }
+
+        let mut gen_entries = match candidate_explore_path {
+            Some(explore_path) => {
+                let cand_target = training.relabel_count / 2;
+                let mut cand_entries = DatasetHandler::load_uniform_sample_from_offset_filtered(
+                    explore_path,
+                    0,
+                    cand_target,
+                    gen_seed.wrapping_add(0x9e3779b9),
+                    is_relabel_candidate_quiet,
+                )
+                .map_err(|e| {
+                    format!(
+                        "Failed to load Candidate exploration dataset '{explore_path}' for deep relabeling: {e}"
+                    )
+                })?;
+                let champ_target = training.relabel_count.saturating_sub(cand_entries.len());
+                let mut champ_entries = DatasetHandler::load_uniform_sample_from_offset_filtered(
+                    &paths.data_path,
+                    gen_start_byte_offset,
+                    champ_target,
+                    gen_seed,
+                    is_relabel_candidate_quiet,
+                )
+                .map_err(|e| {
+                    format!(
+                        "Failed to load current-generation Champion dataset '{}' from offset {gen_start_byte_offset} for deep relabeling: {e}",
+                        paths.data_path
+                    )
+                })?;
+                // If Champion produced fewer than champ_target, top up from Candidate explore file.
+                if champ_entries.len() + cand_entries.len() < training.relabel_count
+                    && cand_entries.len() == cand_target
+                {
+                    let expanded_cand = training
+                        .relabel_count
+                        .saturating_sub(champ_entries.len());
+                    cand_entries = DatasetHandler::load_uniform_sample_from_offset_filtered(
+                        explore_path,
+                        0,
+                        expanded_cand,
+                        gen_seed.wrapping_add(0x9e3779b9),
+                        is_relabel_candidate_quiet,
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "Failed to reload Candidate exploration dataset '{explore_path}' for deep relabeling: {e}"
+                        )
+                    })?;
+                }
+                champ_entries.append(&mut cand_entries);
+                champ_entries
+            }
+            None => DatasetHandler::load_uniform_sample_from_offset_filtered(
+                &paths.data_path,
+                gen_start_byte_offset,
+                training.relabel_count,
+                gen_seed,
+                is_relabel_candidate_quiet,
+            )
+            .map_err(|e| {
+                format!(
+                    "Failed to load current-generation dataset '{}' from offset {gen_start_byte_offset} for deep relabeling: {e}",
+                    paths.data_path
+                )
+            })?,
+        };
+
+        if gen_entries.is_empty() {
+            return Ok(0);
+        }
+
+        let relabel_count = gen_entries.len();
+        let relabel_depth = training.effective_relabel_depth(arena.depth);
+        let relabel_cfg = RelabelConfig::new(
+            relabel_depth,
+            arena.depth,
+            training.relabel_max_nodes,
+            arena.threads,
+        );
+        let t_relabel = std::time::Instant::now();
+        let report = relabel_deep_with_config(
+            &mut gen_entries,
+            relabel_count,
+            &relabel_cfg,
+            current_best_eval,
+        );
+        println!(
+            "IIZ Distillation: accepted={}/{} (full={}, salvaged={}, discarded={}, min_accept_depth={}) at Depth {} (max_nodes={}) in {:.2}s [in_check={}, non_quiet={}, extreme_eval={}, incomplete={}, invalid_sfen={}]",
+            report.accepted_count(),
+            report.attempted,
+            report.full,
+            report.salvaged,
+            report.discarded,
+            report.min_accept_depth,
+            relabel_depth,
+            training.relabel_max_nodes,
+            t_relabel.elapsed().as_secs_f64(),
+            report.discarded_in_check,
+            report.discarded_non_quiet,
+            report.discarded_extreme_eval,
+            report.discarded_incomplete,
+            report.discarded_invalid_sfen,
+        );
+
+        // 衛生フィルタ・深さ基準を満たした採用局面のみを永続プールファイルに fail-closed 追記
+        workspace.append_deep_pool(&report.entries)?;
+        Ok(report.accepted_count())
+    }
+
     /// Step 2: データセットサンプリング読込 & IIZ 深読み再評価 (知識蒸留)
     fn prepare_training_dataset(
         workspace: &LoopWorkspace,
@@ -759,126 +1016,25 @@ impl SelfImprovementLoop {
         // 1. やねうら王流 IIZ (多重反復雑巾絞り):
         // 当該世代の Champion 対局 (50%) + 隔離された Candidate 探査対局 (50%) から
         // 決定論的一様サンプリングし、Champion の Deep Relabeling で教師ラベルを付与する
-        let mut successful_relabelled_count = 0;
-        if training.relabel_count == 0 {
-            println!("IIZ Distillation: skipped (--relabel-count 0)");
-        } else {
-            let mut gen_entries = match candidate_explore_path {
-                Some(explore_path) => {
-                    let cand_target = training.relabel_count / 2;
-                    let mut cand_entries = DatasetHandler::load_uniform_sample_from_offset_filtered(
-                        explore_path,
-                        0,
-                        cand_target,
-                        gen_seed.wrapping_add(0x9e3779b9),
-                        is_relabel_candidate_quiet,
-                    )
-                    .map_err(|e| {
-                        format!(
-                            "Failed to load Candidate exploration dataset '{explore_path}' for deep relabeling: {e}"
-                        )
-                    })?;
-                    let champ_target = training.relabel_count.saturating_sub(cand_entries.len());
-                    let mut champ_entries =
-                        DatasetHandler::load_uniform_sample_from_offset_filtered(
-                            &paths.data_path,
-                            gen_start_byte_offset,
-                            champ_target,
-                            gen_seed,
-                            is_relabel_candidate_quiet,
-                        )
-                        .map_err(|e| {
-                            format!(
-                                "Failed to load current-generation Champion dataset '{}' from offset {gen_start_byte_offset} for deep relabeling: {e}",
-                                paths.data_path
-                            )
-                        })?;
-                    // If Champion produced fewer than champ_target, top up from Candidate explore file.
-                    if champ_entries.len() + cand_entries.len() < training.relabel_count
-                        && cand_entries.len() == cand_target
-                    {
-                        let expanded_cand = training
-                            .relabel_count
-                            .saturating_sub(champ_entries.len());
-                        cand_entries = DatasetHandler::load_uniform_sample_from_offset_filtered(
-                            explore_path,
-                            0,
-                            expanded_cand,
-                            gen_seed.wrapping_add(0x9e3779b9),
-                            is_relabel_candidate_quiet,
-                        )
-                        .map_err(|e| {
-                            format!(
-                                "Failed to reload Candidate exploration dataset '{explore_path}' for deep relabeling: {e}"
-                            )
-                        })?;
-                    }
-                    champ_entries.append(&mut cand_entries);
-                    champ_entries
-                }
-                None => DatasetHandler::load_uniform_sample_from_offset_filtered(
-                    &paths.data_path,
-                    gen_start_byte_offset,
-                    training.relabel_count,
-                    gen_seed,
-                    is_relabel_candidate_quiet,
-                )
-                .map_err(|e| {
-                    format!(
-                        "Failed to load current-generation dataset '{}' from offset {gen_start_byte_offset} for deep relabeling: {e}",
-                        paths.data_path
-                    )
-                })?,
-            };
+        let successful_relabelled_count = Self::relabel_generation_slice(
+            workspace,
+            arena,
+            training,
+            gen_seed,
+            gen_start_byte_offset,
+            candidate_explore_path,
+            current_best_eval,
+        )?;
 
-            if !gen_entries.is_empty() {
-                let relabel_count = gen_entries.len();
-                let relabel_depth = training.effective_relabel_depth(arena.depth);
-                let relabel_cfg = RelabelConfig::new(
-                    relabel_depth,
-                    arena.depth,
-                    training.relabel_max_nodes,
-                    arena.threads,
-                );
-                let t_relabel = std::time::Instant::now();
-                let report = relabel_deep_with_config(
-                    &mut gen_entries,
-                    relabel_count,
-                    &relabel_cfg,
-                    current_best_eval,
-                );
-                println!(
-                    "IIZ Distillation: accepted={}/{} (full={}, salvaged={}, discarded={}, min_accept_depth={}) at Depth {} (max_nodes={}) in {:.2}s [in_check={}, non_quiet={}, extreme_eval={}, incomplete={}, invalid_sfen={}]",
-                    report.accepted_count(),
-                    report.attempted,
-                    report.full,
-                    report.salvaged,
-                    report.discarded,
-                    report.min_accept_depth,
-                    relabel_depth,
-                    training.relabel_max_nodes,
-                    t_relabel.elapsed().as_secs_f64(),
-                    report.discarded_in_check,
-                    report.discarded_non_quiet,
-                    report.discarded_extreme_eval,
-                    report.discarded_incomplete,
-                    report.discarded_invalid_sfen,
-                );
-
-                // 衛生フィルタ・深さ基準を満たした採用局面のみを永続プールファイルに fail-closed 追記
-                workspace.append_deep_pool(&report.entries)?;
-                successful_relabelled_count = report.accepted_count();
-            }
-        }
-
-        // 2. 蓄積された深読み高品質プール (80%) と通常自己対局データ (20%) を静止・衛生フィルタ付きでブレンド
-        let dataset = DatasetHandler::load_sampled_with_deep_pool_filtered(
+        // 2. 蓄積された深読み高品質プール (80%) と通常自己対局データ (20%) を静止・衛生フィルタ + Replay Window 付きでブレンド
+        let dataset = DatasetHandler::load_sampled_with_deep_pool_filtered_windowed(
             &paths.data_path,
             Some(&paths.deep_data_path),
             training.max_dataset_samples,
             TRAINING_DEEP_POOL_RATIO,
             0.5,
             gen_seed,
+            training.replay_window,
             |entry| is_hygienic_quiet_entry(entry, RELABEL_MAX_ABS_EVAL_CP),
         )
         .map_err(|e| format!("Failed to build blended training dataset: {e}"))?;
@@ -1028,8 +1184,7 @@ impl SelfImprovementLoop {
             }),
         };
 
-        let mut overtime = OvertimePolicy::standard(arena.eval_pairs);
-        overtime.max_pairs = arena.effective_max_eval_pairs();
+        let overtime = arena.overtime_policy();
         MatchRunner::run_match_with_overtime(&match_cfg, Some(overtime))
     }
 }
@@ -1152,6 +1307,277 @@ mod tests {
         assert!(
             main_entries.iter().all(|e| e.move_usi != "cand"),
             "Raw Candidate exploration entries must not pollute persistent loop_dataset.tsv"
+        );
+    }
+
+    #[test]
+    fn parse_loop_cli_args_handles_replay_window_bootstrap_only_and_selfplay_nodes_relabel_guard() {
+        let to_args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        let help = loop_help_text();
+        assert!(help.contains("--replay-window"));
+        assert!(help.contains("--bootstrap-only"));
+        assert!(help.contains("--relabel-depth"));
+
+        // Defaults preserve backward compatibility.
+        let LoopCliAction::Run(default_cfg) = parse_loop_cli_args(&[]).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(default_cfg.training.replay_window, 0);
+        assert!(!default_cfg.bootstrap_only);
+
+        // --replay-window accepts 0 and positive integers (space and inline).
+        let LoopCliAction::Run(rw_space) =
+            parse_loop_cli_args(&to_args(&["--replay-window", "50000"])).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(rw_space.training.replay_window, 50_000);
+
+        let LoopCliAction::Run(rw_inline) =
+            parse_loop_cli_args(&to_args(&["--replay-window=12345"])).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(rw_inline.training.replay_window, 12_345);
+
+        let LoopCliAction::Run(rw_zero) =
+            parse_loop_cli_args(&to_args(&["--replay-window", "0"])).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(rw_zero.training.replay_window, 0);
+
+        for bad in [
+            &["--replay-window", "-1"][..],
+            &["--replay-window", "abc"][..],
+            &["--replay-window", ""][..],
+            &["--replay-window="][..],
+            &["--replay-window"][..],
+        ] {
+            assert!(
+                parse_loop_cli_args(&to_args(bad)).is_err(),
+                "expected invalid --replay-window args {bad:?} to fail closed"
+            );
+        }
+
+        // --bootstrap-only parses without value and rejects inline values.
+        let LoopCliAction::Run(boot_cfg) =
+            parse_loop_cli_args(&to_args(&["--bootstrap-only"])).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(boot_cfg.bootstrap_only);
+
+        for bad in [
+            &["--bootstrap-only=true"][..],
+            &["--bootstrap-only="][..],
+            &["--bootstrap-only=1"][..],
+        ] {
+            assert!(
+                parse_loop_cli_args(&to_args(bad)).is_err(),
+                "expected inline value on --bootstrap-only ({bad:?}) to fail closed"
+            );
+        }
+
+        // --selfplay-nodes without explicit --relabel-depth must fail closed.
+        let err_missing_depth = parse_loop_cli_args(&to_args(&["--selfplay-nodes", "5000"]))
+            .expect_err("--selfplay-nodes without --relabel-depth must fail closed");
+        assert!(
+            err_missing_depth.contains("--relabel-depth"),
+            "error must name --relabel-depth, got: {err_missing_depth}"
+        );
+        assert!(
+            parse_loop_cli_args(&to_args(&["--selfplay-nodes=7500"])).is_err(),
+            "inline --selfplay-nodes without --relabel-depth must fail closed"
+        );
+        assert!(
+            parse_loop_cli_args(&to_args(&[
+                "--selfplay-nodes",
+                "5000",
+                "--relabel-count",
+                "0"
+            ]))
+            .is_err(),
+            "--selfplay-nodes without --relabel-depth must fail closed even when --relabel-count 0"
+        );
+
+        // Passing both --selfplay-nodes and explicit --relabel-depth succeeds.
+        let LoopCliAction::Run(nodes_ok) = parse_loop_cli_args(&to_args(&[
+            "--selfplay-nodes",
+            "5000",
+            "--relabel-depth",
+            "4",
+        ]))
+        .expect("--selfplay-nodes with explicit --relabel-depth must succeed") else {
+            panic!("expected Run");
+        };
+        assert_eq!(nodes_ok.arena.selfplay_nodes, Some(5_000));
+        assert_eq!(nodes_ok.training.relabel_depth, Some(4));
+        assert_eq!(
+            nodes_ok
+                .training
+                .effective_relabel_depth(nodes_ok.arena.depth),
+            4
+        );
+    }
+
+    #[test]
+    fn prepare_training_dataset_applies_replay_window_without_mutating_pools() {
+        let tmp = LoopTempDir::new("prepare_replay_window");
+        let paths = LoopStoragePaths {
+            data_path: tmp.path("loop_dataset.tsv"),
+            deep_data_path: tmp.path("deep_dataset.tsv"),
+            best_model_path: tmp.path("best.bin"),
+            candidate_model_path: tmp.path("cand.bin"),
+            candidate_ckpt_path: tmp.path("cand_ckpt.bin"),
+            summary_path: tmp.path("summary.csv"),
+            state_path: tmp.path("state.txt"),
+        };
+        let workspace = LoopWorkspace::open(paths.clone()).unwrap();
+
+        let startpos = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
+        let deep_rows: Vec<DatasetEntry> = (1..=40)
+            .map(|score| DatasetEntry {
+                sfen: startpos.to_string(),
+                score,
+                result: 1.0,
+                move_usi: "7g7f".to_string(),
+            })
+            .collect();
+        let main_rows: Vec<DatasetEntry> = (101..=140)
+            .map(|score| DatasetEntry {
+                sfen: startpos.to_string(),
+                score,
+                result: 0.0,
+                move_usi: "2g2f".to_string(),
+            })
+            .collect();
+        DatasetHandler::append_to_file(&paths.deep_data_path, &deep_rows).unwrap();
+        DatasetHandler::append_to_file(&paths.data_path, &main_rows).unwrap();
+
+        let deep_before = std::fs::read(&paths.deep_data_path).unwrap();
+        let main_before = std::fs::read(&paths.data_path).unwrap();
+
+        let arena = LoopArenaParams {
+            threads: 1,
+            depth: 1,
+            ..Default::default()
+        };
+        let training = LoopTrainingParams {
+            relabel_count: 0,
+            max_dataset_samples: 10,
+            replay_window: 10,
+            ..Default::default()
+        };
+
+        let (dataset, relabelled) = SelfImprovementLoop::prepare_training_dataset(
+            &workspace,
+            &arena,
+            &training,
+            42,
+            0,
+            None,
+            &EvalMode::Hce,
+        )
+        .unwrap()
+        .expect("dataset must be non-empty");
+        assert_eq!(relabelled, 0);
+        assert_eq!(dataset.len(), 10);
+
+        let deep_scores: Vec<i32> = dataset
+            .iter()
+            .filter(|e| e.score <= 40)
+            .map(|e| e.score)
+            .collect();
+        let main_scores: Vec<i32> = dataset
+            .iter()
+            .filter(|e| e.score >= 101)
+            .map(|e| e.score)
+            .collect();
+        assert_eq!(deep_scores.len(), 8);
+        assert_eq!(main_scores.len(), 2);
+        assert!(deep_scores.iter().all(|&s| (31..=40).contains(&s)));
+        assert!(main_scores.iter().all(|&s| (131..=140).contains(&s)));
+        assert_eq!(std::fs::read(&paths.deep_data_path).unwrap(), deep_before);
+        assert_eq!(std::fs::read(&paths.data_path).unwrap(), main_before);
+    }
+
+    #[test]
+    fn bootstrap_only_seeds_pools_with_champion_only_and_leaves_state_summary_and_models_untouched()
+    {
+        let tmp = LoopTempDir::new("bootstrap_only");
+        let paths = LoopStoragePaths {
+            data_path: tmp.path("loop_dataset.tsv"),
+            deep_data_path: tmp.path("deep_dataset.tsv"),
+            best_model_path: tmp.path("best.bin"),
+            candidate_model_path: tmp.path("cand.bin"),
+            candidate_ckpt_path: tmp.path("cand_ckpt.bin"),
+            summary_path: tmp.path("summary.csv"),
+            state_path: tmp.path("state.txt"),
+        };
+
+        // Pre-populate state, summary, Champion, and sentinel Candidate/Checkpoint files.
+        // Non-HalfKP sentinel bytes in candidate_model_path / candidate_ckpt_path also prove
+        // --bootstrap-only never attempts to load Candidate or resume training.
+        let champion = HalfKPEvaluator::new();
+        champion.save_to_file(&paths.best_model_path).unwrap();
+        std::fs::write(&paths.state_path, b"62").unwrap();
+        std::fs::write(&paths.summary_path, b"existing-summary-sentinel\n").unwrap();
+        std::fs::write(&paths.candidate_model_path, b"untouched-cand-sentinel").unwrap();
+        std::fs::write(&paths.candidate_ckpt_path, b"untouched-ckpt-sentinel").unwrap();
+
+        let best_before = std::fs::read(&paths.best_model_path).unwrap();
+        let state_before = std::fs::read(&paths.state_path).unwrap();
+        let summary_before = std::fs::read(&paths.summary_path).unwrap();
+        let cand_before = std::fs::read(&paths.candidate_model_path).unwrap();
+        let ckpt_before = std::fs::read(&paths.candidate_ckpt_path).unwrap();
+
+        let config = LoopConfig {
+            iterations: 3,
+            start_iteration: None,
+            games_per_iteration: 2,
+            bootstrap_only: true,
+            arena: LoopArenaParams {
+                threads: 2,
+                depth: 1,
+                selfplay_nodes: Some(200),
+                eval_pairs: 1,
+                ..Default::default()
+            },
+            training: LoopTrainingParams {
+                relabel_count: 4,
+                relabel_depth: Some(2),
+                relabel_max_nodes: 5_000,
+                ..Default::default()
+            },
+            paths: paths.clone(),
+        };
+
+        SelfImprovementLoop::run(&config).expect("--bootstrap-only must succeed");
+
+        let main_entries = DatasetHandler::load_from_file(&paths.data_path).unwrap();
+        assert!(
+            !main_entries.is_empty(),
+            "--bootstrap-only must append Champion self-play entries to data_path"
+        );
+        let deep_entries = DatasetHandler::load_from_file(&paths.deep_data_path).unwrap();
+        assert!(
+            !deep_entries.is_empty() && deep_entries.len() <= 4,
+            "--bootstrap-only must append relabeled entries to deep_data_path, got {}",
+            deep_entries.len()
+        );
+
+        assert_eq!(std::fs::read(&paths.best_model_path).unwrap(), best_before);
+        assert_eq!(std::fs::read(&paths.state_path).unwrap(), state_before);
+        assert_eq!(std::fs::read(&paths.summary_path).unwrap(), summary_before);
+        assert_eq!(
+            std::fs::read(&paths.candidate_model_path).unwrap(),
+            cand_before
+        );
+        assert_eq!(
+            std::fs::read(&paths.candidate_ckpt_path).unwrap(),
+            ckpt_before
         );
     }
 }

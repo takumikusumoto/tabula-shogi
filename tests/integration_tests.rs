@@ -1422,4 +1422,361 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_entering_king_27_point_declaration_boundary_matrix() {
+        // Helper to assert that non-moving king is not in check (reachable fixture sanity)
+        // and that `can_declare_win` / `can_declare_win_not_in_check` match expectation.
+        let assert_decl = |label: &str, sfen: &str, expected: bool| {
+            let pos = Position::from_sfen(sfen)
+                .unwrap_or_else(|e| panic!("invalid SFEN for '{label}': {e}"));
+            let opp = pos.side_to_move.opposite();
+            assert!(
+                !pos.is_in_check(opp),
+                "fixture '{label}' must not leave non-moving side in check: {sfen}"
+            );
+            assert_eq!(
+                pos.can_declare_win(),
+                expected,
+                "can_declare_win mismatch for '{label}' ({sfen})"
+            );
+            if !pos.is_in_check(pos.side_to_move) {
+                assert_eq!(
+                    pos.can_declare_win_not_in_check(),
+                    expected,
+                    "can_declare_win_not_in_check mismatch for '{label}' ({sfen})"
+                );
+            }
+        };
+
+        // 1. Black 28 pts (exact pass) vs 27 pts (fail)
+        // Enemy zone: K@9a, +P@4a,+L@3a,+N@2a,+S@1a (4), 2G+2S on rank b (4), 2P on rank c (2) = 10 pieces, 10 pts
+        // Hand: 2R1B3P = 18 pts -> 28 pts total; 2R1B2P = 17 pts -> 27 pts total
+        assert_decl(
+            "black exact 28 pts passes",
+            "K4+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B3P 1",
+            true,
+        );
+        assert_decl(
+            "black 27 pts fails",
+            "K4+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B2P 1",
+            false,
+        );
+
+        // 2. White 27 pts (exact pass) vs 26 pts (fail)
+        // Enemy zone (ranks 7-9): 2p on rank g, 2s+2g on rank h, +s+n+l+p + k on rank i = 10 pieces, 10 pts
+        // Hand: 2r1b2p = 17 pts -> 27 pts total; 2r1b1p = 16 pts -> 26 pts total
+        assert_decl(
+            "white exact 27 pts passes",
+            "K8/9/9/9/9/9/3pp4/2ssgg3/+s+n+l+p4k w 2r1b2p 1",
+            true,
+        );
+        assert_decl(
+            "white 26 pts fails",
+            "K8/9/9/9/9/9/3pp4/2ssgg3/+s+n+l+p4k w 2r1b1p 1",
+            false,
+        );
+
+        // 3. Piece count boundary: 9 non-king pieces (+ King = 10) fails even with >= 28 pts
+        assert_decl(
+            "black 9 non-king zone pieces with 29 pts fails (king excluded from count)",
+            "K4+P+L+N+S/3GGSS2/4P4/9/9/9/9/9/8k b 2R2B 1",
+            false,
+        );
+        // White 9 non-king pieces with 29 pts fails
+        assert_decl(
+            "white 9 non-king zone pieces with 29 pts fails",
+            "K8/9/9/9/9/9/4p4/2ssgg3/+s+n+l+p4k w 2r2b 1",
+            false,
+        );
+
+        // 4. Major pieces (Rook, Bishop, Dragon, Horse = 5 pts) & all minor/promoted pieces (= 1 pt)
+        // Zone: K@9a, +P@8a (1), +R@9b, R@8b, +B@7b, B@6b (20), P@9c, L@8c, N@7c, S@6c, G@5c (5) = 10 pieces, 26 pts
+        assert_decl(
+            "all 4 major piece types (R/B/+R/+B=5) + 6 minors (=1) + 2P hand = 28 pts passes",
+            "K+P7/+RR+BB5/PLNSG4/9/9/9/9/9/8k b 2P 1",
+            true,
+        );
+        assert_decl(
+            "all 4 major piece types + 6 minors + 1P hand = 27 pts fails",
+            "K+P7/+RR+BB5/PLNSG4/9/9/9/9/9/8k b P 1",
+            false,
+        );
+
+        // 5. Own king rank boundary (Black rank 3 pass vs rank 4 fail; White rank 7 pass vs rank 6 fail)
+        assert_decl(
+            "black king on rank 3 (c) passes",
+            "5+P+L+N+S/3GGSS2/K3PP3/9/9/9/9/9/8k b 2R1B3P 1",
+            true,
+        );
+        assert_decl(
+            "black king on rank 4 (d) fails",
+            "5+P+L+N+S/3GGSS2/4PP3/K8/9/9/9/9/8k b 2R1B3P 1",
+            false,
+        );
+        assert_decl(
+            "white king on rank 7 (g) passes",
+            "K8/9/9/9/9/9/3pp3k/2ssgg3/+s+n+l+p5 w 2r1b2p 1",
+            true,
+        );
+        assert_decl(
+            "white king on rank 6 (f) fails",
+            "K8/9/9/9/9/8k/3pp4/2ssgg3/+s+n+l+p5 w 2r1b2p 1",
+            false,
+        );
+
+        // 6. Own pieces outside enemy zone excluded from both count and points
+        assert_decl(
+            "own piece outside enemy zone excluded from 10-piece count",
+            "K4+P+L+N+S/3GGSS2/4P4/R8/9/9/9/9/8k b R2B 1",
+            false,
+        );
+        assert_decl(
+            "own major piece outside enemy zone excluded from points (27 + outside B != 28)",
+            "K4+P+L+N+S/3GGSS2/4PP3/4B4/9/9/9/9/8k b 2R1B2P 1",
+            false,
+        );
+
+        // 7. Hand pieces included in points, excluded from 10-piece zone count
+        assert_decl(
+            "hand pieces cannot satisfy 10-piece enemy-zone minimum",
+            "K4+P+L+N+S/3GGSS2/4P4/9/9/9/9/9/8k b 2R2B10P 1",
+            false,
+        );
+
+        // 8. In-check rejection (Black and White)
+        let black_in_check =
+            Position::from_sfen("Kr3+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B3P 1").unwrap();
+        assert!(black_in_check.is_in_check(Color::Black));
+        assert!(
+            !black_in_check.can_declare_win(),
+            "black in check must not be allowed to declare win"
+        );
+
+        let white_in_check =
+            Position::from_sfen("K8/9/9/9/9/9/3pp4/2ssgg3/+s+n+l+p3Rk w 2r1b2p 1").unwrap();
+        assert!(white_in_check.is_in_check(Color::White));
+        assert!(
+            !white_in_check.can_declare_win(),
+            "white in check must not be allowed to declare win"
+        );
+
+        // 9. Opponent king location independence (home camp, center, enemy camp)
+        assert_decl(
+            "opponent king in center (5e)",
+            "K4+P+L+N+S/3GGSS2/4PP3/9/4k4/9/9/9/9 b 2R1B3P 1",
+            true,
+        );
+        assert_decl(
+            "opponent king in black enemy zone (9c)",
+            "K4+P+L+N+S/3GGSS2/k3PP3/9/9/9/9/9/9 b 2R1B3P 1",
+            true,
+        );
+
+        // 10. Missing-king malformed SFEN fails closed
+        let missing_black_king =
+            Position::from_sfen("5+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B3P 1").unwrap();
+        assert!(!missing_black_king.can_declare_win());
+        assert!(!missing_black_king.can_declare_win_not_in_check());
+
+        // 11. Side-to-move inversion
+        assert_decl(
+            "side-to-move inversion: black qualifies, but white to move fails",
+            "K4+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k w 2R1B3P 1",
+            false,
+        );
+
+        // 12. Legal moves not required under CSA 27-point rule
+        let mut no_legal_moves_pos =
+            Position::from_sfen("KRRBBPPPP/NNNNLLLLP/9/9/9/9/9/9/8k b - 1").unwrap();
+        assert!(!no_legal_moves_pos.is_in_check(Color::Black));
+        assert!(
+            MoveGenerator::generate_legal_moves(&mut no_legal_moves_pos).is_empty(),
+            "fixture must have zero legal moves"
+        );
+        assert!(
+            no_legal_moves_pos.can_declare_win(),
+            "27-point rule must not require legal moves"
+        );
+        assert!(no_legal_moves_pos.can_declare_win_not_in_check());
+    }
+
+    #[test]
+    fn test_usi_entering_king_declaration_win_and_go_mate_non_interference() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Child, ChildStdin, Command, Stdio};
+        use std::sync::mpsc::{self, Receiver};
+        use std::time::{Duration, Instant};
+
+        struct UsiProc {
+            child: Child,
+            stdin: Option<ChildStdin>,
+            rx: Receiver<String>,
+        }
+
+        impl UsiProc {
+            fn spawn() -> Self {
+                let mut child = Command::new(env!("CARGO_BIN_EXE_tabula-shogi"))
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("failed to spawn tabula-shogi binary");
+                let stdin = child.stdin.take().expect("child stdin must be piped");
+                let stdout = child.stdout.take().expect("child stdout must be piped");
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().map_while(Result::ok) {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                });
+                Self {
+                    child,
+                    stdin: Some(stdin),
+                    rx,
+                }
+            }
+
+            fn send(&mut self, cmd: &str) {
+                let stdin = self.stdin.as_mut().expect("stdin already closed");
+                writeln!(stdin, "{cmd}").expect("failed to write USI command");
+                stdin.flush().expect("failed to flush USI stdin");
+            }
+
+            fn read_until(
+                &self,
+                predicate: impl Fn(&str) -> bool,
+                timeout: Duration,
+            ) -> Vec<String> {
+                let deadline = Instant::now() + timeout;
+                let mut lines = Vec::new();
+                loop {
+                    let remaining = deadline
+                        .checked_duration_since(Instant::now())
+                        .expect("timed out waiting for USI response");
+                    let line = self
+                        .rx
+                        .recv_timeout(remaining)
+                        .expect("timed out or EOF waiting for USI response");
+                    let matched = predicate(&line);
+                    lines.push(line);
+                    if matched {
+                        return lines;
+                    }
+                }
+            }
+        }
+
+        impl Drop for UsiProc {
+            fn drop(&mut self) {
+                self.stdin.take();
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        let timeout = Duration::from_secs(10);
+        let mut proc = UsiProc::spawn();
+
+        // 1. Standard 27-point rule works out of the box (no EnteringKingRule option advertised)
+        proc.send("usi");
+        let usi_lines = proc.read_until(|l| l == "usiok", timeout);
+        assert!(
+            !usi_lines.iter().any(|l| l.contains("EnteringKingRule")),
+            "27-point rule must be always active without an EnteringKingRule USI option: {:?}",
+            usi_lines
+        );
+
+        proc.send("setoption name Eval_Type value HCE");
+        proc.send("setoption name OwnBook value true");
+        proc.send("isready");
+        proc.read_until(|l| l == "readyok", timeout);
+        proc.send("usinewgame");
+
+        let assert_decl_response = |lines: &[String], label: &str| {
+            let info_idx = lines
+                .iter()
+                .position(|l| l == "info score mate +")
+                .unwrap_or_else(|| {
+                    panic!("{label}: missing 'info score mate +', got: {:?}", lines)
+                });
+            let bm_idx = lines
+                .iter()
+                .position(|l| l == "bestmove win")
+                .unwrap_or_else(|| panic!("{label}: missing 'bestmove win', got: {:?}", lines));
+            assert!(
+                info_idx < bm_idx,
+                "{label}: 'info score mate +' must precede 'bestmove win', got: {:?}",
+                lines
+            );
+            assert_eq!(
+                lines.last().map(String::as_str),
+                Some("bestmove win"),
+                "{label}: final line must be 'bestmove win', got: {:?}",
+                lines
+            );
+        };
+
+        // 2. Black declaration win with OwnBook=true & unique 1-ply mate present -> immediate bestmove win
+        let black_decl_with_mate = "KRRBBPPPP/NNNNLLLPP/9/9/9/3ppp3/3pkp3/3p1p3/4P4 b G 1";
+        proc.send(&format!("position sfen {black_decl_with_mate}"));
+        proc.send("go btime 10000 wtime 10000");
+        let lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        assert_decl_response(&lines, "black decl with book+mate");
+
+        // 3. `go mate` on the same position still finds the checkmate G*5h
+        proc.send("go mate");
+        let mate_lines = proc.read_until(|l| l.starts_with("checkmate "), timeout);
+        assert_eq!(
+            mate_lines.last().map(String::as_str),
+            Some("checkmate G*5h")
+        );
+
+        // 4. `go mate` on a pure declaration-win position (no checkmate) returns checkmate nomate
+        let black_decl_only = "K4+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B3P 1";
+        proc.send(&format!("position sfen {black_decl_only}"));
+        proc.send("go mate");
+        let nomate_lines = proc.read_until(|l| l.starts_with("checkmate "), timeout);
+        assert_eq!(
+            nomate_lines.last().map(String::as_str),
+            Some("checkmate nomate")
+        );
+
+        // 5. White declaration win with Threads=2 (Lazy SMP helpers must shut down cleanly)
+        proc.send("setoption name OwnBook value false");
+        proc.send("setoption name Threads value 2");
+        proc.send("isready");
+        proc.read_until(|l| l == "readyok", timeout);
+
+        let white_decl = "K8/9/9/9/9/9/3pp4/2ssgg3/+s+n+l+p4k w 2r1b2p 1";
+        proc.send(&format!("position sfen {white_decl}"));
+        proc.send("go btime 10000 wtime 10000");
+        let smp_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        assert_decl_response(&smp_lines, "white decl with Threads=2");
+
+        // 6. Subsequent normal search after Threads=2 declaration win still works cleanly
+        proc.send("position startpos");
+        proc.send("go depth 1");
+        let follow_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        assert!(
+            follow_lines.iter().any(|l| l.starts_with("info depth ")),
+            "subsequent startpos search with OwnBook=false must emit info depth output, got: {:?}",
+            follow_lines
+        );
+        assert!(
+            follow_lines
+                .last()
+                .is_some_and(|l| l.starts_with("bestmove ") && l != "bestmove win"),
+            "subsequent startpos search must return normal move, got: {:?}",
+            follow_lines
+        );
+
+        proc.send("quit");
+        proc.stdin.take();
+        let status = proc.child.wait().expect("failed to wait for child exit");
+        assert!(status.success(), "engine must exit cleanly on quit");
+    }
 }

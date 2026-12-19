@@ -28,13 +28,13 @@ pub(crate) fn with_default_max_nodes<R>(
 pub enum GameEndReason {
     Checkmate,
     Resignation,
+    DeclarationWin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawReason {
     Sennichite,
     MaxPliesExceeded,
-    Jishogi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +45,13 @@ pub enum GameResult {
 }
 
 impl GameResult {
+    fn win(winner: Color, reason: GameEndReason) -> Self {
+        match winner {
+            Color::Black => GameResult::BlackWin(reason),
+            Color::White => GameResult::WhiteWin(reason),
+        }
+    }
+
     pub fn score_black(&self) -> f32 {
         match self {
             GameResult::BlackWin(_) => 1.0,
@@ -59,9 +66,10 @@ impl GameResult {
             | GameResult::WhiteWin(GameEndReason::Checkmate) => "%TSUMI",
             GameResult::BlackWin(GameEndReason::Resignation)
             | GameResult::WhiteWin(GameEndReason::Resignation) => "%TORYO",
+            GameResult::BlackWin(GameEndReason::DeclarationWin)
+            | GameResult::WhiteWin(GameEndReason::DeclarationWin) => "%KACHI",
             GameResult::Draw(DrawReason::Sennichite) => "%SENNICHITE",
-            GameResult::Draw(DrawReason::MaxPliesExceeded)
-            | GameResult::Draw(DrawReason::Jishogi) => "%JISHOGI",
+            GameResult::Draw(DrawReason::MaxPliesExceeded) => "%JISHOGI",
         }
     }
 }
@@ -123,18 +131,31 @@ impl GameRunner {
         engine: &mut SearchEngine,
         rng: &mut SimpleRng,
     ) -> GameRecord {
+        Self::play_game_from_position(game_id, Position::startpos(), config, engine, rng)
+    }
+
+    /// 指定局面から自己対局を 1 局実行する。
+    /// `engine.max_nodes` が未設定 (`None`) の場合は安全弁として
+    /// `DEFAULT_SELFPLAY_MAX_NODES` を適用し、終了時に元の設定へ戻す。
+    pub fn play_game_from_position(
+        game_id: usize,
+        initial_pos: Position,
+        config: &SelfPlayConfig,
+        engine: &mut SearchEngine,
+        rng: &mut SimpleRng,
+    ) -> GameRecord {
         with_default_max_nodes(engine, DEFAULT_SELFPLAY_MAX_NODES, |eng| {
-            Self::play_game_inner(game_id, config, eng, rng)
+            Self::play_game_inner(game_id, initial_pos, config, eng, rng)
         })
     }
 
     fn play_game_inner(
         game_id: usize,
+        mut pos: Position,
         config: &SelfPlayConfig,
         engine: &mut SearchEngine,
         rng: &mut SimpleRng,
     ) -> GameRecord {
-        let mut pos = Position::startpos();
         let mut plies = Vec::with_capacity(128);
         let mut consecutive_low_eval_black = 0;
         let mut consecutive_low_eval_white = 0;
@@ -148,27 +169,30 @@ impl GameRunner {
                 break;
             }
 
-            // 2. 手数上限判定
+            // 2. 詰み判定 (合法手なし = 詰み負け; 規定最終手での詰みは最大手数引き分けに優先)
+            let legal_moves = MoveGenerator::generate_legal_moves(&mut pos);
+            if legal_moves.is_empty() {
+                result = GameResult::win(pos.side_to_move.opposite(), GameEndReason::Checkmate);
+                break;
+            }
+
+            // 3. 手数上限判定 (規定手数超過後の宣言は不可 = 最大手数引き分け)
             if pos.ply > config.max_plies {
                 result = GameResult::Draw(DrawReason::MaxPliesExceeded);
                 break;
             }
 
-            // 3. 合法手の生成
-            let legal_moves = MoveGenerator::generate_legal_moves(&mut pos);
-            if legal_moves.is_empty() {
-                // 合法手なし = 詰み負け
-                result = match pos.side_to_move {
-                    Color::Black => GameResult::WhiteWin(GameEndReason::Checkmate),
-                    Color::White => GameResult::BlackWin(GameEndReason::Checkmate),
-                };
+            // 4. 入玉宣言勝ち判定 (27点法)
+            // 宣言局面自体は着手を伴わないため plies には積まず、直前までの全教師局面へ勝敗結果を反映する
+            if pos.can_declare_win() {
+                result = GameResult::win(pos.side_to_move, GameEndReason::DeclarationWin);
                 break;
             }
 
             let sfen = pos.to_sfen();
             let current_side = pos.side_to_move;
 
-            // 4. 着手の決定
+            // 5. 着手の決定
             let (chosen_move, score) = if pos.ply <= config.temperature_plies {
                 // 序盤の多様性確保: config.use_book が有効な場合のみ定跡ツリーから確率サンプリング (白紙自律強化学習時は無効化)
                 let book_sample = if config.use_book {
@@ -195,10 +219,10 @@ impl GameRunner {
                     match t_mv {
                         Some(mv) => (mv, t_score),
                         None => {
-                            result = match current_side {
-                                Color::Black => GameResult::WhiteWin(GameEndReason::Resignation),
-                                Color::White => GameResult::BlackWin(GameEndReason::Resignation),
-                            };
+                            result = GameResult::win(
+                                current_side.opposite(),
+                                GameEndReason::Resignation,
+                            );
                             break;
                         }
                     }
@@ -210,27 +234,37 @@ impl GameRunner {
                     Some(node_budget) => engine.search_fixed_nodes_outcome(&mut pos, node_budget),
                     None => engine.search_fixed_depth_outcome(&mut pos, config.depth),
                 };
-                let best_mv = outcome.best_move();
-                let eval_score = match outcome {
-                    crate::search::SearchOutcome::Book { .. } => {
-                        // 定跡手の場合はスコア0で汚染せず、エンジンの静的評価値を初期ラベルとして付与
-                        engine.evaluate(&pos)
+                let (best_mv, eval_score) = match outcome {
+                    crate::search::SearchOutcome::DeclarationWin => {
+                        result = GameResult::win(current_side, GameEndReason::DeclarationWin);
+                        break;
                     }
-                    crate::search::SearchOutcome::Completed { score, .. } => score,
-                    crate::search::SearchOutcome::Aborted { fallback_score, .. } => fallback_score,
-                    crate::search::SearchOutcome::MateProven { score, .. } => score,
                     crate::search::SearchOutcome::NoLegalMoves => {
-                        -crate::search::engine::MATE_SCORE
+                        result = GameResult::win(current_side.opposite(), GameEndReason::Checkmate);
+                        break;
+                    }
+                    crate::search::SearchOutcome::Book { best_move } => {
+                        // 定跡手の場合はスコア0で汚染せず、エンジンの静的評価値を初期ラベルとして付与
+                        (Some(best_move), engine.evaluate(&pos))
+                    }
+                    crate::search::SearchOutcome::Completed {
+                        score, best_move, ..
+                    } => (best_move, score),
+                    crate::search::SearchOutcome::Aborted {
+                        fallback_score,
+                        best_move,
+                        ..
+                    } => (best_move, fallback_score),
+                    crate::search::SearchOutcome::MateProven { score, best_move } => {
+                        (best_move, score)
                     }
                 };
                 match best_mv {
                     Some(mv) => (mv, eval_score),
                     None => {
                         // 探索がNoneを返した場合は投了扱い
-                        result = match current_side {
-                            Color::Black => GameResult::WhiteWin(GameEndReason::Resignation),
-                            Color::White => GameResult::BlackWin(GameEndReason::Resignation),
-                        };
+                        result =
+                            GameResult::win(current_side.opposite(), GameEndReason::Resignation);
                         break;
                     }
                 }

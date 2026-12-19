@@ -10,7 +10,8 @@ pub use loop_pipeline::{
     MAX_IIZ_RELABEL_PER_GEN, SelfImprovementLoop, loop_help_text, parse_loop_cli_args,
 };
 pub use match_runner::{
-    DEFAULT_ARENA_MAX_NODES, MatchConfig, MatchResult, MatchRunner, OvertimePolicy,
+    DEFAULT_ARENA_MAX_NODES, DEFAULT_OVERTIME_MIN_WIN_RATE, MatchConfig, MatchResult, MatchRunner,
+    OvertimePolicy,
 };
 pub use sprt::{
     PromotionVerdict, Sprt, SprtConfig, SprtStatus, elo_diff_from_win_rate,

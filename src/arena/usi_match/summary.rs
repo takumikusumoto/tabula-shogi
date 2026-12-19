@@ -123,7 +123,7 @@ pub fn format_summary(config: &UsiMatchConfig, summary: &UsiMatchSummary) -> Str
          Test Engine W/L/D: {} / {} / {} (WinRate: {:.2}%, Est. Elo: {:+.1})\n\
          Pair Breakdown  : WW={} WD={} WL+DD={} (WL={}, DD={}) LD={} LL={}\n\
          SPRT Verdict    : {}\n\
-         Terminations    : checkmate={} resign={} repetition={} max_plies={} illegal={} protocol={} timeout={} crash={} perpetual={}\n\
+         Terminations    : checkmate={} resign={} declaration_win={} repetition={} max_plies={} illegal={} protocol={} timeout={} crash={} perpetual={}\n\
          Engine Faults   : baseline={} (illegal={} protocol={} timeout={} crash={} perpetual={}) | test={} (illegal={} protocol={} timeout={} crash={} perpetual={})\n",
         config.base_path,
         config.base_eval,
@@ -161,6 +161,7 @@ pub fn format_summary(config: &UsiMatchConfig, summary: &UsiMatchSummary) -> Str
         sprt_line,
         t.checkmate,
         t.resign,
+        t.declaration_win,
         t.repetition_draw,
         t.max_plies_draw,
         t.illegal_move,
@@ -414,6 +415,7 @@ pub fn serialize_summary_json(config: &UsiMatchConfig, summary: &UsiMatchSummary
     out.push_str("  \"terminations\": {\n");
     let _ = writeln!(out, "    \"checkmate\": {},", t.checkmate);
     let _ = writeln!(out, "    \"resign\": {},", t.resign);
+    let _ = writeln!(out, "    \"declaration_win\": {},", t.declaration_win);
     let _ = writeln!(out, "    \"illegal_move\": {},", t.illegal_move);
     let _ = writeln!(out, "    \"protocol_error\": {},", t.protocol_error);
     let _ = writeln!(out, "    \"timeout\": {},", t.timeout);

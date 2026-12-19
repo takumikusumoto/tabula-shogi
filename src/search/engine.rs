@@ -6,7 +6,8 @@ use super::ordering::{
 };
 use super::pruning::{
     MovePruningInput, MovePruningNode, NmpInput, can_null_move_prune, can_reverse_futility_prune,
-    may_give_check, nmp_child_depth, nmp_cutoff_score, refine_eval_with_tt,
+    is_king_entering_enemy_zone, is_king_in_or_entering_enemy_zone, may_give_check,
+    nmp_child_depth, nmp_cutoff_score, refine_eval_with_tt,
 };
 use super::time_mgr::{TimeControl, TimeManager};
 use super::tt::{NodeType, TranspositionTable};
@@ -43,7 +44,7 @@ const fn check_extension(in_check: bool, depth: u8, ply: usize) -> u8 {
     }
 }
 
-/// 探索結果の詳細種別（通常完了、探索中断、定跡ヒット、詰み証明、合法手なし）
+/// 探索結果の詳細種別（通常完了、探索中断、定跡ヒット、詰み証明、入玉宣言勝ち、合法手なし）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchOutcome {
     /// 反復深化が指定深さまで正常に完了
@@ -62,6 +63,8 @@ pub enum SearchOutcome {
     Book { best_move: Move },
     /// df-pn 詰み探索による証明完了
     MateProven { score: i32, best_move: Option<Move> },
+    /// 公式 27 点法による入玉宣言勝ち（ルート局面で即時成立）
+    DeclarationWin,
     /// 合法手なし（投了局面）
     NoLegalMoves,
 }
@@ -74,7 +77,7 @@ impl SearchOutcome {
             SearchOutcome::Aborted { best_move, .. } => best_move,
             SearchOutcome::Book { best_move } => Some(best_move),
             SearchOutcome::MateProven { best_move, .. } => best_move,
-            SearchOutcome::NoLegalMoves => None,
+            SearchOutcome::DeclarationWin | SearchOutcome::NoLegalMoves => None,
         }
     }
 
@@ -85,11 +88,12 @@ impl SearchOutcome {
             SearchOutcome::Aborted { fallback_score, .. } => fallback_score,
             SearchOutcome::Book { .. } => 0,
             SearchOutcome::MateProven { score, .. } => score,
+            SearchOutcome::DeclarationWin => MATE_SCORE,
             SearchOutcome::NoLegalMoves => -MATE_SCORE,
         }
     }
 
-    /// 完了した反復深化の深さを返す（定跡・詰み証明・合法手なし等の非反復深化ケースは 0、ただし MateProven は 1）
+    /// 完了した反復深化の深さを返す（定跡・入玉宣言・合法手なし等の非反復深化ケースは 0、ただし MateProven は 1）
     #[inline]
     pub fn completed_depth(&self) -> u8 {
         match *self {
@@ -97,13 +101,15 @@ impl SearchOutcome {
             SearchOutcome::Aborted {
                 completed_depth, ..
             } => completed_depth,
-            SearchOutcome::Book { .. } | SearchOutcome::NoLegalMoves => 0,
+            SearchOutcome::Book { .. }
+            | SearchOutcome::DeclarationWin
+            | SearchOutcome::NoLegalMoves => 0,
             SearchOutcome::MateProven { .. } => 1,
         }
     }
 
     /// 深読み再評価（ラベル生成）に安全に採用できる評価値を取得
-    /// 定跡（Book）や探索中断（Aborted）は信頼できる深さの評価値ではないため絶対に採用しない
+    /// 定跡（Book）・入玉宣言（DeclarationWin）・探索中断（Aborted）は信頼できる深さの評価値ではないため絶対に採用しない
     #[inline]
     pub fn reliable_score_for_relabel(&self, min_depth: u8) -> Option<i32> {
         match *self {
@@ -144,6 +150,7 @@ impl SearchInfo {
 /// 探索中のイベント通知（SearchEngine から標準出力を分離するためのアダプタ境界）
 #[derive(Debug, Clone)]
 pub enum SearchEvent {
+    DeclarationWin,
     BookMove(Move),
     IllegalBookMove(Move),
     MateFound(Move),
@@ -835,6 +842,13 @@ impl SearchEngine {
         ctx: &SearchContext,
         mut on_event: impl FnMut(SearchEvent),
     ) -> SearchOutcome {
+        // 0. 入玉宣言勝ち（27 点法）を最優先で即時判定（定跡照会・df-pn 事前探索・合法手生成より前）
+        if pos.can_declare_win() {
+            self.nodes = 0;
+            on_event(SearchEvent::DeclarationWin);
+            return SearchOutcome::DeclarationWin;
+        }
+
         // 1. 定跡データベースの照会 (use_book が有効な場合のみ)
         if spec.check_book
             && let Some(book_move) = OpeningBook::probe(pos)
@@ -1206,6 +1220,11 @@ impl SearchEngine {
 
         let in_check = pos.is_in_check(pos.side_to_move);
 
+        // 入玉宣言勝ち（27 点法）: 非王手時に自玉が敵陣 3 段目以内かを 1 分岐で検査し成立時は勝ちスコア返却
+        if !in_check && pos.can_declare_win_not_in_check() {
+            return MATE_SCORE - (ply as i32);
+        }
+
         // Check Extension (王手延長: 王手がかかっているときは深さを維持、ただし手数・深さ制限)
         depth += check_extension(in_check, depth, ply);
 
@@ -1255,11 +1274,15 @@ impl SearchEngine {
         // TT 境界による評価値精緻化（NMP 判定のみに適用し、TT には元の static_eval をそのまま保存）
         let nmp_eval = static_eval.map(|eval| refine_eval_with_tt(eval, tt_eval_bound));
 
-        // 構造化 Null Move Pruning (ADR-0010 第 2 層: 非PV・非王手・refined_eval >= beta・非詰み域・R = 3 + depth / 6)
+        // 構造化 Null Move Pruning (ADR-0010 第 2 層: 非PV・非王手・相手入玉脅威なし・refined_eval >= beta・非詰み域・R = 3 + depth / 6)
         if can_null_move_prune(NmpInput {
             allow_null,
             is_pv,
             in_check,
+            opp_entering_king_threat: is_king_in_or_entering_enemy_zone(
+                pos,
+                pos.side_to_move.opposite(),
+            ),
             depth,
             ply,
             beta,
@@ -1279,8 +1302,15 @@ impl SearchEngine {
             }
         }
 
-        // Reverse Futility Pruning (非PV・非王手・非詰み域の深さ1〜2で静的評価値が十分に高い場合はベータカット)
-        if can_reverse_futility_prune(depth, is_pv, in_check, beta, static_eval) {
+        // Reverse Futility Pruning (非PV・非王手・相手玉非入玉・非詰み域の深さ1〜2で静的評価値が十分に高い場合はベータカット)
+        if can_reverse_futility_prune(
+            depth,
+            is_pv,
+            in_check,
+            pos.is_king_in_enemy_zone(pos.side_to_move.opposite()),
+            beta,
+            static_eval,
+        ) {
             return beta;
         }
 
@@ -1300,7 +1330,15 @@ impl SearchEngine {
         let mut best_score = -INF;
         let mut legal_move_count = 0usize;
         let us = pos.side_to_move;
-        let pruning_node = MovePruningNode::new(depth, is_pv, in_check, alpha, static_eval);
+        let us_king_in_enemy_zone = pos.is_king_in_enemy_zone(us);
+        let pruning_node = MovePruningNode::new(
+            depth,
+            is_pv,
+            in_check,
+            us_king_in_enemy_zone,
+            alpha,
+            static_eval,
+        );
 
         while let Some(scored) =
             picker.next(pos, Some(&self.history), &mut self.ply_move_scratch[ply])
@@ -1312,8 +1350,9 @@ impl SearchEngine {
                 mv.is_promote() || is_capture || (mv.is_drop() && mv.to().is_promoted_zone(us));
 
             // 前方枝刈り候補判定（SEE / Futility / 単純 LMP）:
-            // 非PV・非王手・非詰み域・legal_move_count >= 1 の候補は、幾何学的に王手不可能なら do_move せず即スキップし、
-            // 王手候補手のみ do_move 後に正確な is_in_check を確認して非王手なら即巻き戻し（王手手保護）
+            // 非PV・非王手・自玉非入玉・非詰み域・legal_move_count >= 1 かつ自玉入玉移動でない候補は、
+            // 幾何学的に王手不可能なら do_move せず即スキップし、王手候補手のみ do_move 後に正確な
+            // is_in_check を確認して非王手なら即巻き戻し（王手手保護）
             let prune_if_non_check = pruning_node.is_non_check_prune_candidate(MovePruningInput {
                 legal_move_count,
                 best_score,
@@ -1321,7 +1360,7 @@ impl SearchEngine {
                 is_quiet,
                 is_tactical,
                 see: scored.see,
-            });
+            }) && !is_king_entering_enemy_zone(pos, mv);
             if prune_if_non_check && !may_give_check(pos, mv) {
                 continue;
             }

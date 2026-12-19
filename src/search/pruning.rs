@@ -1,7 +1,7 @@
 use super::engine::MATE_SCORE;
 use super::tt::NodeType;
 use crate::board::Position;
-use crate::types::{Move, PieceType};
+use crate::types::{Color, Move, PieceType};
 
 /// 既存の固定 cp マージン定数（ADR-0010: Stage B では新規追加・多段拡張しない）
 pub const REVERSE_FUTILITY_MARGIN: i32 = 120;
@@ -52,6 +52,7 @@ pub struct NmpInput {
     pub allow_null: bool,
     pub is_pv: bool,
     pub in_check: bool,
+    pub opp_entering_king_threat: bool,
     pub depth: u8,
     pub ply: usize,
     pub beta: i32,
@@ -59,11 +60,14 @@ pub struct NmpInput {
 }
 
 /// 構造化 NMP の発火条件判定（普遍構造ガードのみ・cp 定数ゼロ）
+/// 相手玉が敵陣 3 段目以内または直前段にいるときは、浅い null 探索の qsearch が
+/// 相手の 1 手入玉宣言（静手・非王手捕獲）を見落とすのを防ぐため抑止する。
 #[inline(always)]
 pub const fn can_null_move_prune(input: NmpInput) -> bool {
     if !input.allow_null
         || input.is_pv
         || input.in_check
+        || input.opp_entering_king_threat
         || input.depth < NMP_MIN_DEPTH
         || input.ply == 0
         || !is_non_mate_score(input.beta)
@@ -94,15 +98,23 @@ pub const fn lmp_move_limit(depth: u8) -> Option<usize> {
 }
 
 /// Reverse Futility Pruning のノード単位発火判定
+/// 相手玉が敵陣 3 段目以内のときは次手での入玉宣言勝ち見落としを防ぐため抑止する
 #[inline(always)]
 pub const fn can_reverse_futility_prune(
     depth: u8,
     is_pv: bool,
     in_check: bool,
+    opp_king_in_enemy_zone: bool,
     beta: i32,
     static_eval: Option<i32>,
 ) -> bool {
-    if is_pv || in_check || depth == 0 || depth > 2 || !is_non_mate_score(beta) {
+    if is_pv
+        || in_check
+        || opp_king_in_enemy_zone
+        || depth == 0
+        || depth > 2
+        || !is_non_mate_score(beta)
+    {
         return false;
     }
     match static_eval {
@@ -111,16 +123,17 @@ pub const fn can_reverse_futility_prune(
     }
 }
 
-/// Futility Pruning のノード単位前提判定（`depth == 1`・非 PV・非王手・非詰み域・マージン不足）
+/// Futility Pruning のノード単位前提判定（`depth == 1`・非 PV・非王手・自玉非入玉・非詰み域・マージン不足）
 #[inline(always)]
 pub const fn can_futility_prune_node(
     depth: u8,
     is_pv: bool,
     in_check: bool,
+    us_king_in_enemy_zone: bool,
     alpha: i32,
     static_eval: Option<i32>,
 ) -> bool {
-    if is_pv || in_check || depth != 1 || !is_non_mate_score(alpha) {
+    if is_pv || in_check || us_king_in_enemy_zone || depth != 1 || !is_non_mate_score(alpha) {
         return false;
     }
     match static_eval {
@@ -146,6 +159,7 @@ pub struct MovePruningNode {
     pub depth: u8,
     pub is_pv: bool,
     pub in_check: bool,
+    pub us_king_in_enemy_zone: bool,
     pub alpha: i32,
     pub futility_prunable: bool,
     pub lmp_limit: Option<usize>,
@@ -157,6 +171,7 @@ impl MovePruningNode {
         depth: u8,
         is_pv: bool,
         in_check: bool,
+        us_king_in_enemy_zone: bool,
         alpha: i32,
         static_eval: Option<i32>,
     ) -> Self {
@@ -164,17 +179,26 @@ impl MovePruningNode {
             depth,
             is_pv,
             in_check,
+            us_king_in_enemy_zone,
             alpha,
-            futility_prunable: can_futility_prune_node(depth, is_pv, in_check, alpha, static_eval),
+            futility_prunable: can_futility_prune_node(
+                depth,
+                is_pv,
+                in_check,
+                us_king_in_enemy_zone,
+                alpha,
+                static_eval,
+            ),
             lmp_limit: lmp_move_limit(depth),
         }
     }
 
-    /// 王手手保護 (`!gives_check`) を除く、1 手あたりの前方枝刈り候補判定（SEE / Futility / LMP）
+    /// 王手手保護 (`!gives_check`) および自玉入玉移動保護を除く、1 手あたりの前方枝刈り候補判定（SEE / Futility / LMP）
     #[inline(always)]
     pub const fn is_non_check_prune_candidate(&self, input: MovePruningInput) -> bool {
         if self.is_pv
             || self.in_check
+            || self.us_king_in_enemy_zone
             || input.legal_move_count == 0
             || !is_non_mate_score(self.alpha)
             || input.best_score <= -NON_MATE_SCORE_BOUND
@@ -206,6 +230,32 @@ impl MovePruningNode {
 
         false
     }
+}
+
+/// 疑似合法手 `mv` が手番側の玉を敵陣 3 段目以内へ入玉させる手か判定する
+#[inline(always)]
+pub fn is_king_entering_enemy_zone(pos: &Position, mv: Move) -> bool {
+    let us = pos.side_to_move;
+    pos.king_sq[us.index()].is_some_and(|ksq| mv.from() == Some(ksq))
+        && mv.to().is_promoted_zone(us)
+}
+
+/// 指定手番の玉が敵陣 3 段目以内の直前段（先手 4 段目 / 後手 6 段目）にいるか判定する
+#[inline(always)]
+pub fn is_king_at_enemy_zone_border(pos: &Position, color: Color) -> bool {
+    pos.king_sq[color.index()].is_some_and(|ksq| match color {
+        Color::Black => ksq.rank() == 3,
+        Color::White => ksq.rank() == 5,
+    })
+}
+
+/// 指定手番の玉が敵陣 3 段目以内または直前段（先手 1–4 段 / 後手 6–9 段）にいるか判定する
+#[inline(always)]
+pub fn is_king_in_or_entering_enemy_zone(pos: &Position, color: Color) -> bool {
+    pos.king_sq[color.index()].is_some_and(|ksq| match color {
+        Color::Black => ksq.rank() <= 3,
+        Color::White => ksq.rank() >= 5,
+    })
 }
 
 /// 疑似合法手 `mv` が相手玉に王手（直接王手または開き王手）を与え得るかの高速保守フィルタ。
@@ -296,22 +346,97 @@ mod tests {
 
     #[test]
     fn reverse_futility_pruning_enforces_non_pv_non_check_non_mate_and_margin() {
-        // 正常発火（非PV・非王手・非詰み域・depth=1,2）
-        assert!(can_reverse_futility_prune(1, false, false, 100, Some(220)));
-        assert!(!can_reverse_futility_prune(1, false, false, 100, Some(219)));
-        assert!(can_reverse_futility_prune(2, false, false, 100, Some(340)));
-        assert!(!can_reverse_futility_prune(2, false, false, 100, Some(339)));
+        // 正常発火（非PV・非王手・相手玉非入玉・非詰み域・depth=1,2）
+        assert!(can_reverse_futility_prune(
+            1,
+            false,
+            false,
+            false,
+            100,
+            Some(220)
+        ));
+        assert!(!can_reverse_futility_prune(
+            1,
+            false,
+            false,
+            false,
+            100,
+            Some(219)
+        ));
+        assert!(can_reverse_futility_prune(
+            2,
+            false,
+            false,
+            false,
+            100,
+            Some(340)
+        ));
+        assert!(!can_reverse_futility_prune(
+            2,
+            false,
+            false,
+            false,
+            100,
+            Some(339)
+        ));
 
-        // PV ノード・王手・深さ外・static_eval なしでは発火しない
-        assert!(!can_reverse_futility_prune(1, true, false, 100, Some(500)));
-        assert!(!can_reverse_futility_prune(1, false, true, 100, Some(500)));
-        assert!(!can_reverse_futility_prune(0, false, false, 100, Some(500)));
-        assert!(!can_reverse_futility_prune(3, false, false, 100, Some(500)));
-        assert!(!can_reverse_futility_prune(1, false, false, 100, None));
+        // PV ノード・王手・相手玉入玉済み・深さ外・static_eval なしでは発火しない
+        assert!(!can_reverse_futility_prune(
+            1,
+            true,
+            false,
+            false,
+            100,
+            Some(500)
+        ));
+        assert!(!can_reverse_futility_prune(
+            1,
+            false,
+            true,
+            false,
+            100,
+            Some(500)
+        ));
+        assert!(!can_reverse_futility_prune(
+            1,
+            false,
+            false,
+            true,
+            100,
+            Some(500)
+        ));
+        assert!(!can_reverse_futility_prune(
+            2,
+            false,
+            false,
+            true,
+            100,
+            Some(800)
+        ));
+        assert!(!can_reverse_futility_prune(
+            0,
+            false,
+            false,
+            false,
+            100,
+            Some(500)
+        ));
+        assert!(!can_reverse_futility_prune(
+            3,
+            false,
+            false,
+            false,
+            100,
+            Some(500)
+        ));
+        assert!(!can_reverse_futility_prune(
+            1, false, false, false, 100, None
+        ));
 
         // 正負双方の詰みスコア域では発火しない（|beta| >= MATE_SCORE - 200）
         assert!(!can_reverse_futility_prune(
             1,
+            false,
             false,
             false,
             NON_MATE_SCORE_BOUND,
@@ -321,11 +446,13 @@ mod tests {
             1,
             false,
             false,
+            false,
             -NON_MATE_SCORE_BOUND,
             Some(0)
         ));
         assert!(can_reverse_futility_prune(
             1,
+            false,
             false,
             false,
             -(NON_MATE_SCORE_BOUND - 1),
@@ -335,16 +462,60 @@ mod tests {
 
     #[test]
     fn futility_pruning_node_enforces_non_pv_non_check_non_mate_and_depth_one() {
-        assert!(can_futility_prune_node(1, false, false, 100, Some(-80)));
-        assert!(!can_futility_prune_node(1, false, false, 100, Some(-79)));
-
-        // PV・王手・depth != 1・static_eval なし・正負詰み域では発火しない
-        assert!(!can_futility_prune_node(1, true, false, 100, Some(-500)));
-        assert!(!can_futility_prune_node(1, false, true, 100, Some(-500)));
-        assert!(!can_futility_prune_node(2, false, false, 100, Some(-500)));
-        assert!(!can_futility_prune_node(1, false, false, 100, None));
+        assert!(can_futility_prune_node(
+            1,
+            false,
+            false,
+            false,
+            100,
+            Some(-80)
+        ));
         assert!(!can_futility_prune_node(
             1,
+            false,
+            false,
+            false,
+            100,
+            Some(-79)
+        ));
+
+        // PV・王手・自玉入玉済み・depth != 1・static_eval なし・正負詰み域では発火しない
+        assert!(!can_futility_prune_node(
+            1,
+            true,
+            false,
+            false,
+            100,
+            Some(-500)
+        ));
+        assert!(!can_futility_prune_node(
+            1,
+            false,
+            true,
+            false,
+            100,
+            Some(-500)
+        ));
+        assert!(!can_futility_prune_node(
+            1,
+            false,
+            false,
+            true,
+            100,
+            Some(-500)
+        ));
+        assert!(!can_futility_prune_node(
+            2,
+            false,
+            false,
+            false,
+            100,
+            Some(-500)
+        ));
+        assert!(!can_futility_prune_node(1, false, false, false, 100, None));
+        assert!(!can_futility_prune_node(
+            1,
+            false,
             false,
             false,
             NON_MATE_SCORE_BOUND,
@@ -352,6 +523,7 @@ mod tests {
         ));
         assert!(!can_futility_prune_node(
             1,
+            false,
             false,
             false,
             -NON_MATE_SCORE_BOUND,
@@ -362,8 +534,11 @@ mod tests {
     #[test]
     fn move_pruning_candidate_covers_see_futility_lmp_and_all_safety_guards() {
         // 1. Futility candidate at depth 1 (non-tactical, legal_move_count >= 1)
-        let d1_futile = MovePruningNode::new(1, false, false, 100, Some(-100));
+        let d1_futile = MovePruningNode::new(1, false, false, false, 100, Some(-100));
         assert!(d1_futile.is_non_check_prune_candidate(QUIET_NON_TACTICAL));
+        // 自玉入玉済みなら Futility / LMP / SEE すべて抑止する
+        let d1_entering = MovePruningNode::new(1, false, false, true, 100, Some(-100));
+        assert!(!d1_entering.is_non_check_prune_candidate(QUIET_NON_TACTICAL));
         // legal_move_count == 0 は絶対に枝刈りしない（ステイルメイト誤判定防止）
         assert!(!d1_futile.is_non_check_prune_candidate(MovePruningInput {
             legal_move_count: 0,
@@ -383,7 +558,7 @@ mod tests {
         // 2. LMP candidate at depths 1..=3 (is_quiet only, legal_move_count >= limit)
         for (depth, limit) in [(1u8, 4usize), (2, 7), (3, 12)] {
             // static_eval は Futility 非発火側（+500）にして LMP 単体を検証
-            let node = MovePruningNode::new(depth, false, false, 0, Some(500));
+            let node = MovePruningNode::new(depth, false, false, false, 0, Some(500));
             let at_limit = MovePruningInput {
                 legal_move_count: limit,
                 best_score: -10,
@@ -420,28 +595,30 @@ mod tests {
                 is_tactical: true,
                 ..at_limit
             }));
-            // PV ノード・王手中・詰み窓では LMP 非発火
+            // PV ノード・王手中・自玉入玉済み・詰み窓では LMP 非発火
             let far_late = MovePruningInput {
                 legal_move_count: limit + 10,
                 ..at_limit
             };
-            let pv_node = MovePruningNode::new(depth, true, false, 0, Some(500));
+            let pv_node = MovePruningNode::new(depth, true, false, false, 0, Some(500));
             assert!(!pv_node.is_non_check_prune_candidate(far_late));
-            let chk_node = MovePruningNode::new(depth, false, true, 0, Some(500));
+            let chk_node = MovePruningNode::new(depth, false, true, false, 0, Some(500));
             assert!(!chk_node.is_non_check_prune_candidate(far_late));
+            let entering_node = MovePruningNode::new(depth, false, false, true, 0, Some(500));
+            assert!(!entering_node.is_non_check_prune_candidate(far_late));
             let mate_node =
-                MovePruningNode::new(depth, false, false, NON_MATE_SCORE_BOUND, Some(500));
+                MovePruningNode::new(depth, false, false, false, NON_MATE_SCORE_BOUND, Some(500));
             assert!(!mate_node.is_non_check_prune_candidate(far_late));
         }
 
         // depth 4 以上では LMP 発火しない
-        let d4_node = MovePruningNode::new(4, false, false, 0, Some(500));
+        let d4_node = MovePruningNode::new(4, false, false, false, 0, Some(500));
         assert!(!d4_node.is_non_check_prune_candidate(MovePruningInput {
             legal_move_count: 50,
             ..QUIET_NON_TACTICAL
         }));
 
-        // 3. SEE Pruning candidate at depth 1..=2 (is_capture, see < -(depth * 120), non-PV/non-check/non-mate)
+        // 3. SEE Pruning candidate at depth 1..=2 (is_capture, see < -(depth * 120), non-PV/non-check/non-entering/non-mate)
         let bad_capture = MovePruningInput {
             legal_move_count: 1,
             best_score: -10,
@@ -450,7 +627,7 @@ mod tests {
             is_tactical: true,
             see: -500,
         };
-        let d2_node = MovePruningNode::new(2, false, false, 0, Some(500));
+        let d2_node = MovePruningNode::new(2, false, false, false, 0, Some(500));
         assert!(d2_node.is_non_check_prune_candidate(MovePruningInput {
             see: -241,
             ..bad_capture
@@ -467,14 +644,56 @@ mod tests {
             best_score: -NON_MATE_SCORE_BOUND,
             ..bad_capture
         }));
-        let d0_node = MovePruningNode::new(0, false, false, 0, Some(500));
+        let d0_node = MovePruningNode::new(0, false, false, false, 0, Some(500));
         assert!(!d0_node.is_non_check_prune_candidate(bad_capture));
-        let d2_pv = MovePruningNode::new(2, true, false, 0, Some(500));
+        let d2_pv = MovePruningNode::new(2, true, false, false, 0, Some(500));
         assert!(!d2_pv.is_non_check_prune_candidate(bad_capture));
-        let d2_mate = MovePruningNode::new(2, false, false, -NON_MATE_SCORE_BOUND, Some(500));
+        let d2_entering = MovePruningNode::new(2, false, false, true, 0, Some(500));
+        assert!(!d2_entering.is_non_check_prune_candidate(bad_capture));
+        let d2_mate =
+            MovePruningNode::new(2, false, false, false, -NON_MATE_SCORE_BOUND, Some(500));
         assert!(!d2_mate.is_non_check_prune_candidate(bad_capture));
-        let d3_node = MovePruningNode::new(3, false, false, 0, Some(500));
+        let d3_node = MovePruningNode::new(3, false, false, false, 0, Some(500));
         assert!(!d3_node.is_non_check_prune_candidate(bad_capture));
+    }
+
+    #[test]
+    fn king_entering_zone_and_border_helpers_handle_black_white_drops_and_missing_king() {
+        // Black King on 5d (rank 4 = border), White King on 5f (rank 6 = border)
+        let pos_b = Position::from_sfen("9/9/9/4K4/9/4k4/9/9/9 b P 1").unwrap();
+        assert!(is_king_at_enemy_zone_border(&pos_b, Color::Black));
+        assert!(is_king_at_enemy_zone_border(&pos_b, Color::White));
+        assert!(is_king_entering_enemy_zone(
+            &pos_b,
+            Move::from_usi("5d5c").unwrap()
+        ));
+        assert!(!is_king_entering_enemy_zone(
+            &pos_b,
+            Move::from_usi("5d4d").unwrap()
+        ));
+        assert!(!is_king_entering_enemy_zone(
+            &pos_b,
+            Move::from_usi("P*5c").unwrap()
+        ));
+
+        // White side to move: 5f5g enters White enemy zone (rank 7), 5f5e does not
+        let pos_w = Position::from_sfen("9/9/9/4K4/9/4k4/9/9/9 w p 1").unwrap();
+        assert!(is_king_entering_enemy_zone(
+            &pos_w,
+            Move::from_usi("5f5g").unwrap()
+        ));
+        assert!(!is_king_entering_enemy_zone(
+            &pos_w,
+            Move::from_usi("5f5e").unwrap()
+        ));
+
+        // Missing-king malformed SFEN fails closed even on drops into the enemy zone
+        let no_king = Position::from_sfen("9/9/9/9/9/9/9/9/4k4 b P 1").unwrap();
+        assert!(!is_king_at_enemy_zone_border(&no_king, Color::Black));
+        assert!(!is_king_entering_enemy_zone(
+            &no_king,
+            Move::from_usi("P*5c").unwrap()
+        ));
     }
 
     #[test]
@@ -603,13 +822,14 @@ mod tests {
             allow_null: true,
             is_pv: false,
             in_check: false,
+            opp_entering_king_threat: false,
             depth: 3,
             ply: 1,
             beta: 100,
             refined_eval: Some(200),
         };
 
-        // Normal firing: allow_null, !is_pv, !in_check, depth >= 3, ply > 0, non-mate beta, refined_eval >= beta
+        // Normal firing: allow_null, !is_pv, !in_check, !opp_entering_king_threat, depth >= 3, ply > 0, non-mate beta, refined_eval >= beta
         assert!(can_null_move_prune(NmpInput {
             refined_eval: Some(100),
             ..base
@@ -632,6 +852,10 @@ mod tests {
         }));
         assert!(!can_null_move_prune(NmpInput {
             in_check: true,
+            ..base
+        }));
+        assert!(!can_null_move_prune(NmpInput {
+            opp_entering_king_threat: true,
             ..base
         }));
         assert!(!can_null_move_prune(NmpInput { depth: 2, ..base }));

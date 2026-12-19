@@ -222,12 +222,50 @@ impl DatasetHandler {
     where
         F: Fn(&DatasetEntry) -> bool,
     {
+        Self::load_sampled_with_deep_pool_filtered_windowed(
+            main_path,
+            deep_path,
+            total_sample,
+            deep_ratio,
+            recent_ratio,
+            seed,
+            0,
+            predicate,
+        )
+    }
+
+    /// 衛生・静止フィルタ (`predicate`) と非破壊 Replay Window (`replay_window`) を適用しながら
+    /// 深読みプール優先でサンプリングするデータローダー。
+    ///
+    /// - `replay_window == 0`: 無制限（単一パス、既存挙動と完全同一）。
+    /// - `replay_window > 0`: 各プール (`deep_path`, `main_path`) について 2-pass `BufReader` ストリーミングを行い、
+    ///   フィルタ通過レコードの末尾 `replay_window` 件のみを対象に 50% 最新 / 50% リザーバ抽出を行う。
+    ///   メモリ使用量は `O(total_sample)` に厳密制限され、TSV ファイルは一切変更されない。
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_sampled_with_deep_pool_filtered_windowed<F>(
+        main_path: &str,
+        deep_path: Option<&str>,
+        total_sample: usize,
+        deep_ratio: f64,
+        recent_ratio: f64,
+        seed: u64,
+        replay_window: usize,
+        predicate: F,
+    ) -> io::Result<Vec<DatasetEntry>>
+    where
+        F: Fn(&DatasetEntry) -> bool,
+    {
         let target_deep = ((total_sample as f64) * deep_ratio.clamp(0.0, 1.0)).round() as usize;
         let deep_entries = match deep_path {
             Some(dp) if target_deep > 0 => match path_exists_fail_closed(dp)? {
-                true => {
-                    Self::load_sampled_unshuffled_filtered(dp, target_deep, 0.5, seed, &predicate)?
-                }
+                true => Self::load_sampled_unshuffled_filtered_windowed(
+                    dp,
+                    target_deep,
+                    0.5,
+                    seed,
+                    replay_window,
+                    &predicate,
+                )?,
                 false => Vec::new(),
             },
             _ => Vec::new(),
@@ -235,11 +273,12 @@ impl DatasetHandler {
 
         let remaining = total_sample.saturating_sub(deep_entries.len());
         let mut main_entries = if remaining > 0 && path_exists_fail_closed(main_path)? {
-            Self::load_sampled_unshuffled_filtered(
+            Self::load_sampled_unshuffled_filtered_windowed(
                 main_path,
                 remaining,
                 recent_ratio,
                 seed.wrapping_add(1),
+                replay_window,
                 &predicate,
             )?
         } else {
@@ -261,24 +300,65 @@ impl DatasetHandler {
         recent_ratio: f64,
         seed: u64,
     ) -> io::Result<Vec<DatasetEntry>> {
-        Self::load_sampled_unshuffled_filtered(path, total_sample, recent_ratio, seed, |_| true)
+        Self::load_sampled_unshuffled_filtered_windowed(
+            path,
+            total_sample,
+            recent_ratio,
+            seed,
+            0,
+            |_| true,
+        )
     }
 
-    fn load_sampled_unshuffled_filtered<F>(
+    fn load_sampled_unshuffled_filtered_windowed<F>(
         path: &str,
         total_sample: usize,
         recent_ratio: f64,
         seed: u64,
+        replay_window: usize,
         predicate: F,
     ) -> io::Result<Vec<DatasetEntry>>
     where
         F: Fn(&DatasetEntry) -> bool,
     {
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("Dataset path '{path}' is not a regular file"),
+            ));
+        }
         if total_sample == 0 {
             return Ok(Vec::new());
         }
-        let reader = BufReader::new(file);
+
+        let mut line_buf = String::new();
+        let skip_passing = if replay_window > 0 {
+            let mut total_passing = 0usize;
+            let mut reader = BufReader::new(file);
+            loop {
+                line_buf.clear();
+                let bytes_read = reader.read_line(&mut line_buf)?;
+                if bytes_read == 0 {
+                    break;
+                }
+                if let Some(entry) = Self::parse_entry(&line_buf)
+                    && predicate(&entry)
+                {
+                    total_passing += 1;
+                }
+            }
+            if total_passing == 0 {
+                return Ok(Vec::new());
+            }
+            file = reader.into_inner();
+            file.seek(SeekFrom::Start(0))?;
+            total_passing.saturating_sub(replay_window)
+        } else {
+            0
+        };
+
+        let mut reader = BufReader::new(file);
 
         let clamped_ratio = recent_ratio.clamp(0.0, 1.0);
         let recent_target = ((total_sample as f64) * clamped_ratio).round() as usize;
@@ -287,12 +367,21 @@ impl DatasetHandler {
         let mut recent_queue = VecDeque::with_capacity(recent_target);
         let mut history_samples = Vec::with_capacity(history_target);
         let mut history_count = 0usize;
+        let mut skipped_passing = 0usize;
         let mut rng = SimpleRng::new(if seed == 0 { 0xdeadbeefcafe } else { seed });
 
-        for line in reader.lines() {
-            let l = line?;
-            if let Some(entry) = Self::parse_entry(&l) {
+        loop {
+            line_buf.clear();
+            let bytes_read = reader.read_line(&mut line_buf)?;
+            if bytes_read == 0 {
+                break;
+            }
+            if let Some(entry) = Self::parse_entry(&line_buf) {
                 if !predicate(&entry) {
+                    continue;
+                }
+                if skipped_passing < skip_passing {
+                    skipped_passing += 1;
                     continue;
                 }
                 if recent_target == 0 {
@@ -907,6 +996,204 @@ mod tests {
         assert_eq!(
             main_cnt, 20,
             "20% of filtered batch must come from main pool"
+        );
+    }
+
+    #[test]
+    fn load_sampled_with_deep_pool_filtered_windowed_caps_to_trailing_passing_window_without_mutating_files()
+     {
+        let startpos = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
+        let capture = DatasetEntry {
+            sfen: "lnsgkgsnl/1r5b1/pppppp1pp/9/6p2/6P2/PPPPPP1PP/1B5R1/LNSGKGSNL b - 1".to_string(),
+            score: 100,
+            result: 1.0,
+            move_usi: "3f3e".to_string(),
+        };
+        let extreme = DatasetEntry {
+            sfen: startpos.to_string(),
+            score: 3500,
+            result: 1.0,
+            move_usi: "7g7f".to_string(),
+        };
+
+        let tmp = TempDirGuard::new("replay_window");
+        let main_path = tmp.path("main.tsv");
+        let deep_path = tmp.path("deep.tsv");
+
+        // 100 passing deep entries (scores 1..=100), interleaved with non-passing captures/extremes.
+        let mut deep_rows = Vec::new();
+        for s in 1..=100 {
+            deep_rows.push(DatasetEntry {
+                sfen: startpos.to_string(),
+                score: s,
+                result: 1.0,
+                move_usi: "7g7f".to_string(),
+            });
+            if s % 2 == 0 {
+                deep_rows.push(capture.clone());
+            } else {
+                deep_rows.push(extreme.clone());
+            }
+        }
+        // Trailing non-passing rows must not consume replay-window slots.
+        for _ in 0..15 {
+            deep_rows.push(capture.clone());
+        }
+
+        // 60 passing main entries (scores 1001..=1060), interleaved with non-passing rows.
+        let mut main_rows = Vec::new();
+        for s in 1001..=1060 {
+            main_rows.push(DatasetEntry {
+                sfen: startpos.to_string(),
+                score: s,
+                result: 0.0,
+                move_usi: "2g2f".to_string(),
+            });
+            main_rows.push(extreme.clone());
+        }
+
+        DatasetHandler::append_to_file(&deep_path, &deep_rows).unwrap();
+        DatasetHandler::append_to_file(&main_path, &main_rows).unwrap();
+
+        let deep_bytes_before = std::fs::read(&deep_path).unwrap();
+        let main_bytes_before = std::fs::read(&main_path).unwrap();
+
+        // 1. Blended 80% deep / 20% main strictly within trailing 25 passing entries of each pool.
+        let blended = DatasetHandler::load_sampled_with_deep_pool_filtered_windowed(
+            &main_path,
+            Some(&deep_path),
+            20,
+            0.8,
+            0.5,
+            42,
+            25,
+            |e| is_hygienic_quiet_entry(e, 3000),
+        )
+        .unwrap();
+        assert_eq!(blended.len(), 20);
+        let deep_selected: Vec<i32> = blended
+            .iter()
+            .filter(|e| e.score <= 100)
+            .map(|e| e.score)
+            .collect();
+        let main_selected: Vec<i32> = blended
+            .iter()
+            .filter(|e| e.score >= 1001)
+            .map(|e| e.score)
+            .collect();
+        assert_eq!(
+            deep_selected.len(),
+            16,
+            "80% of sample must come from deep pool"
+        );
+        assert_eq!(
+            main_selected.len(),
+            4,
+            "20% of sample must come from main pool"
+        );
+        assert!(
+            deep_selected.iter().all(|&s| (76..=100).contains(&s)),
+            "Deep pool sample must draw exclusively from trailing 25 passing entries (76..=100), got {deep_selected:?}"
+        );
+        assert!(
+            main_selected.iter().all(|&s| (1036..=1060).contains(&s)),
+            "Main pool sample must draw exclusively from trailing 25 passing entries (1036..=1060), got {main_selected:?}"
+        );
+
+        // 2. 50% recent / 50% reservoir split strictly inside the trailing 40-entry window (61..=100).
+        let split = DatasetHandler::load_sampled_with_deep_pool_filtered_windowed(
+            &main_path,
+            Some(&deep_path),
+            20,
+            1.0,
+            0.5,
+            99,
+            40,
+            |e| is_hygienic_quiet_entry(e, 3000),
+        )
+        .unwrap();
+        assert_eq!(split.len(), 20);
+        let mut recent_hits: Vec<i32> = split
+            .iter()
+            .map(|e| e.score)
+            .filter(|s| (91..=100).contains(s))
+            .collect();
+        recent_hits.sort_unstable();
+        assert_eq!(
+            recent_hits,
+            (91..=100).collect::<Vec<_>>(),
+            "All 10 trailing entries (91..=100) must occupy the 50% recent half within the window"
+        );
+        let reservoir_hits: Vec<i32> = split
+            .iter()
+            .map(|e| e.score)
+            .filter(|s| (61..=90).contains(s))
+            .collect();
+        assert_eq!(
+            reservoir_hits.len(),
+            10,
+            "Exactly 10 entries must be reservoir-sampled from the earlier half (61..=90) of the window"
+        );
+        assert!(
+            split.iter().all(|e| e.score >= 61),
+            "No entries older than the replay window (<= 60) may leak into the sample"
+        );
+
+        // 3. replay_window == 0 (unlimited) and replay_window >= total_passing match unwindowed loader bit-exact.
+        let unwindowed = DatasetHandler::load_sampled_with_deep_pool_filtered(
+            &main_path,
+            Some(&deep_path),
+            30,
+            0.8,
+            0.5,
+            123,
+            |e| is_hygienic_quiet_entry(e, 3000),
+        )
+        .unwrap();
+        let window_zero = DatasetHandler::load_sampled_with_deep_pool_filtered_windowed(
+            &main_path,
+            Some(&deep_path),
+            30,
+            0.8,
+            0.5,
+            123,
+            0,
+            |e| is_hygienic_quiet_entry(e, 3000),
+        )
+        .unwrap();
+        let window_large = DatasetHandler::load_sampled_with_deep_pool_filtered_windowed(
+            &main_path,
+            Some(&deep_path),
+            30,
+            0.8,
+            0.5,
+            123,
+            500,
+            |e| is_hygienic_quiet_entry(e, 3000),
+        )
+        .unwrap();
+        assert_eq!(window_zero, unwindowed);
+        assert_eq!(window_large, unwindowed);
+
+        // 4. Underlying TSV files must remain completely untouched on disk.
+        assert_eq!(std::fs::read(&deep_path).unwrap(), deep_bytes_before);
+        assert_eq!(std::fs::read(&main_path).unwrap(), main_bytes_before);
+
+        // 5. Existing unreadable deep pool (directory) still fails closed with replay_window > 0.
+        let deep_dir = tmp.path("deep_dir");
+        std::fs::create_dir_all(&deep_dir).unwrap();
+        assert!(
+            DatasetHandler::load_sampled_with_deep_pool_filtered_windowed(
+                &main_path,
+                Some(&deep_dir),
+                10,
+                0.8,
+                0.5,
+                7,
+                20,
+                |_| true,
+            )
+            .is_err()
         );
     }
 }

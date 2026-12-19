@@ -116,8 +116,11 @@ fn classify_outcome(
             fallback_score,
             best_move,
         } if completed_depth >= min_accept_depth => (fallback_score, best_move, false),
-        // MateProven scores are extreme mate values and intentionally excluded by hygiene filtering.
-        SearchOutcome::MateProven { .. } => return OutcomeDecision::DiscardExtremeEval,
+        // MateProven and DeclarationWin are terminal winning evaluations and intentionally
+        // excluded by hygiene filtering.
+        SearchOutcome::MateProven { .. } | SearchOutcome::DeclarationWin => {
+            return OutcomeDecision::DiscardExtremeEval;
+        }
         SearchOutcome::Completed { .. }
         | SearchOutcome::Aborted { .. }
         | SearchOutcome::Book { .. }
@@ -510,7 +513,8 @@ mod tests {
             OutcomeDecision::DiscardIncomplete
         );
 
-        // MateProven, Book, and NoLegalMoves are always excluded
+        // MateProven and DeclarationWin are excluded as extreme terminal evaluations;
+        // Book and NoLegalMoves are excluded as incomplete.
         assert_eq!(
             classify_outcome(
                 &pos,
@@ -518,6 +522,16 @@ mod tests {
                     score: MATE_SCORE - 1,
                     best_move: mv,
                 },
+                4,
+                3,
+                RELABEL_MAX_ABS_EVAL_CP,
+            ),
+            OutcomeDecision::DiscardExtremeEval
+        );
+        assert_eq!(
+            classify_outcome(
+                &pos,
+                SearchOutcome::DeclarationWin,
                 4,
                 3,
                 RELABEL_MAX_ABS_EVAL_CP,
@@ -546,5 +560,63 @@ mod tests {
             ),
             OutcomeDecision::DiscardIncomplete
         );
+    }
+
+    #[test]
+    fn relabel_deep_with_config_discards_declaration_win_as_extreme_eval() {
+        use crate::movegen::MoveGenerator;
+
+        let black_decl_sfen = "K4+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B3P 1";
+        let white_decl_sfen = "K8/9/9/9/9/9/3pp4/2ssgg3/+s+n+l+p4k w 2r1b2p 1";
+        let startpos_sfen = Position::startpos().to_sfen();
+
+        let mut black_decl_pos = Position::from_sfen(black_decl_sfen).unwrap();
+        assert!(black_decl_pos.can_declare_win());
+        assert!(!black_decl_pos.is_in_check(black_decl_pos.side_to_move));
+        assert!(!black_decl_pos.is_in_check(black_decl_pos.side_to_move.opposite()));
+        let black_quiet_mv = Move::from_usi("9a8a").unwrap();
+        assert!(MoveGenerator::generate_legal_moves(&mut black_decl_pos).contains(&black_quiet_mv));
+        assert!(!is_tactical_move(&black_decl_pos, black_quiet_mv));
+
+        let mut white_decl_pos = Position::from_sfen(white_decl_sfen).unwrap();
+        assert!(white_decl_pos.can_declare_win());
+        assert!(!white_decl_pos.is_in_check(white_decl_pos.side_to_move));
+        assert!(!white_decl_pos.is_in_check(white_decl_pos.side_to_move.opposite()));
+        let white_quiet_mv = Move::from_usi("1i2i").unwrap();
+        assert!(MoveGenerator::generate_legal_moves(&mut white_decl_pos).contains(&white_quiet_mv));
+        assert!(!is_tactical_move(&white_decl_pos, white_quiet_mv));
+
+        let mut entries = vec![
+            DatasetEntry {
+                sfen: black_decl_sfen.to_string(),
+                score: 0,
+                result: 1.0,
+                move_usi: black_quiet_mv.to_usi(),
+            },
+            DatasetEntry {
+                sfen: startpos_sfen.clone(),
+                score: 0,
+                result: 0.5,
+                move_usi: "7g7f".to_string(),
+            },
+            DatasetEntry {
+                sfen: white_decl_sfen.to_string(),
+                score: 0,
+                result: 1.0,
+                move_usi: white_quiet_mv.to_usi(),
+            },
+        ];
+
+        let cfg = RelabelConfig::new(2, 1, DEFAULT_RELABEL_MAX_NODES, 1);
+        let report = relabel_deep_with_config(&mut entries, 3, &cfg, &EvalMode::Hce);
+
+        assert_eq!(report.attempted, 3);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].sfen, startpos_sfen);
+        assert_eq!(report.discarded_extreme_eval, 2);
+        assert_eq!(report.discarded_incomplete, 0);
+        assert_eq!(report.discarded_in_check, 0);
+        assert_eq!(report.discarded_non_quiet, 0);
+        assert_eq!(report.discarded, 2);
     }
 }

@@ -2287,3 +2287,718 @@ fn geometric_aspiration_preserves_abort_tt_pv_fischer_mates_halfkp_and_1mib_stac
         .join()
         .expect("geometric aspiration HalfKP search must complete cleanly on 1 MiB stack");
 }
+
+#[test]
+fn entering_king_root_declaration_precedes_book_dfpn_and_movegen() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use tabula_shogi::Color;
+    use tabula_shogi::search::{DfpnSolver, SearchEvent, SearchOutcome, TimeControl};
+
+    // 1. Declaration-win position that ALSO has a unique 1-ply checkmate (G*5h).
+    // Root search must return DeclarationWin immediately (before book & dfpn_precheck),
+    // while DfpnSolver (`go mate`) still finds the checkmate G*5h.
+    let sfen_decl_with_mate = "KRRBBPPPP/NNNNLLLPP/9/9/9/3ppp3/3pkp3/3p1p3/4P4 b G 1";
+    let mut pos = Position::from_sfen(sfen_decl_with_mate).unwrap();
+    assert!(pos.can_declare_win());
+    assert!(!pos.is_in_check(Color::White));
+
+    let mut solver = DfpnSolver::new(100_000);
+    let (is_mate, mate_mv) = solver.solve(&mut pos);
+    assert!(is_mate, "df-pn must still solve checkmate on fixture");
+    assert_eq!(mate_mv.map(|m| m.to_usi()).as_deref(), Some("G*5h"));
+
+    let mut engine = SearchEngine::new(16).with_use_book(true);
+    let tc = TimeControl {
+        btime: Some(10_000),
+        wtime: Some(10_000),
+        ..TimeControl::default()
+    };
+    let mut events = Vec::new();
+    let outcome =
+        engine.search_with_events(&mut pos, &tc, Arc::new(AtomicBool::new(false)), |ev| {
+            events.push(ev);
+        });
+
+    assert_eq!(outcome, SearchOutcome::DeclarationWin);
+    assert_eq!(outcome.best_move(), None);
+    assert_eq!(outcome.score(), 28_000);
+    assert_eq!(outcome.completed_depth(), 0);
+    assert_eq!(outcome.reliable_score_for_relabel(1), None);
+    assert_eq!(engine.nodes(), 0);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(events[0], SearchEvent::DeclarationWin));
+
+    // Fixed-depth and fixed-nodes entrypoints also return DeclarationWin immediately
+    assert_eq!(
+        engine.search_fixed_depth_outcome(&mut pos, 2),
+        SearchOutcome::DeclarationWin
+    );
+    assert_eq!(
+        engine.search_fixed_nodes_outcome(&mut pos, 100),
+        SearchOutcome::DeclarationWin
+    );
+
+    // 2. Declaration-win position with ZERO legal moves:
+    // Root search must return DeclarationWin (before movegen), NOT NoLegalMoves.
+    let mut no_moves_pos = Position::from_sfen("KRRBBPPPP/NNNNLLLLP/9/9/9/9/9/9/8k b - 1").unwrap();
+    assert!(no_moves_pos.can_declare_win());
+    assert!(MoveGenerator::generate_legal_moves(&mut no_moves_pos).is_empty());
+
+    let mut no_move_events = Vec::new();
+    let no_move_outcome = engine.search_with_events(
+        &mut no_moves_pos,
+        &tc,
+        Arc::new(AtomicBool::new(false)),
+        |ev| no_move_events.push(ev),
+    );
+    assert_eq!(no_move_outcome, SearchOutcome::DeclarationWin);
+    assert_eq!(no_move_events.len(), 1);
+    assert!(matches!(no_move_events[0], SearchEvent::DeclarationWin));
+
+    // 3. Declaration-win position with NO checkmate: df-pn must report no mate.
+    let mut decl_only_pos =
+        Position::from_sfen("K4+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B3P 1").unwrap();
+    assert!(decl_only_pos.can_declare_win());
+    let (decl_is_mate, decl_mate_mv) = solver.solve(&mut decl_only_pos);
+    assert!(
+        !decl_is_mate && decl_mate_mv.is_none(),
+        "df-pn must not treat entering-king declaration as checkmate"
+    );
+}
+
+#[test]
+fn entering_king_negamax_achieves_declaration_win_by_king_entry_tenth_piece_and_capture() {
+    use tabula_shogi::Color;
+    use tabula_shogi::search::{DfpnSolver, SearchOutcome};
+
+    let mut engine = SearchEngine::new(16).with_use_book(false);
+
+    // 1. Move king into enemy zone (rank 4 -> rank 3), rejecting tempting capture 5d5e outside zone.
+    // Black has 10 zone pcs (2R, 2B, 4G, 2S = 26 pts) + 2P in hand = 28 pts, King on 5d.
+    let mut king_entry_pos =
+        Position::from_sfen("RRBBGGGG1/SS7/9/4K4/4l4/9/9/9/8k b 2P 1").unwrap();
+    assert!(!king_entry_pos.is_in_check(Color::White));
+    assert!(!king_entry_pos.can_declare_win());
+
+    // `go mate` (df-pn) must NOT report a 1-move-to-declaration position as checkmate.
+    let mut solver = DfpnSolver::new(100_000);
+    let (is_mate, mate_mv) = solver.solve(&mut king_entry_pos);
+    assert!(
+        !is_mate && mate_mv.is_none(),
+        "df-pn must not treat 1-move-to-declaration position as checkmate"
+    );
+
+    let out = engine.search_fixed_depth_outcome(&mut king_entry_pos, 2);
+    let SearchOutcome::Completed {
+        score,
+        best_move: Some(bm),
+        ..
+    } = out
+    else {
+        panic!("expected Completed outcome, got {out:?}");
+    };
+    assert_eq!(
+        score, 27_998,
+        "2-ply declaration win must score MATE_SCORE - 2"
+    );
+    assert_eq!(
+        bm.from().map(|s| s.to_usi()).as_deref(),
+        Some("5d"),
+        "expected king move from 5d, got {}",
+        bm.to_usi()
+    );
+    assert!(
+        bm.to().is_promoted_zone(Color::Black),
+        "king must step into enemy 3-rank zone, got {}",
+        bm.to_usi()
+    );
+
+    // 2a. Drop 10th piece into enemy zone (K already in zone, 9 zone pcs = 25 pts + 3P hand = 28 pts).
+    let mut drop_10th_pos = Position::from_sfen("RRBBGGGGK/S8/9/9/9/9/9/9/8k b 3P 1").unwrap();
+    assert!(!drop_10th_pos.is_in_check(Color::White));
+    assert!(!drop_10th_pos.can_declare_win());
+
+    let out = engine.search_fixed_depth_outcome(&mut drop_10th_pos, 2);
+    let SearchOutcome::Completed {
+        score,
+        best_move: Some(bm),
+        ..
+    } = out
+    else {
+        panic!("expected Completed outcome, got {out:?}");
+    };
+    assert_eq!(score, 27_998);
+    assert!(
+        bm.is_drop() && bm.to().is_promoted_zone(Color::Black),
+        "must drop 10th piece into enemy zone, got {}",
+        bm.to_usi()
+    );
+
+    // 2b. Move 10th piece from rank 4 into rank 3 (9 zone pcs = 25 pts + 2P hand = 27 pts:
+    // dropping P* leaves 27 pts < 28, capturing 5d5e leaves 9 zone pcs; only moving S 5d into rank 3 wins).
+    let mut move_10th_pos = Position::from_sfen("RRBBGGGGK/S8/9/4S4/4l4/9/9/9/8k b 2P 1").unwrap();
+    assert!(!move_10th_pos.is_in_check(Color::White));
+    assert!(!move_10th_pos.can_declare_win());
+
+    let out = engine.search_fixed_depth_outcome(&mut move_10th_pos, 2);
+    let SearchOutcome::Completed {
+        score,
+        best_move: Some(bm),
+        ..
+    } = out
+    else {
+        panic!("expected Completed outcome, got {out:?}");
+    };
+    assert_eq!(score, 27_998);
+    assert_eq!(bm.from().map(|s| s.to_usi()).as_deref(), Some("5d"));
+    assert!(
+        bm.to().is_promoted_zone(Color::Black),
+        "must move 10th piece (S) into enemy zone, got {}",
+        bm.to_usi()
+    );
+
+    // 3a. Capture final point for Black (27 -> 28 points): 10 zone pcs = 26 pts + 1P hand = 27 pts.
+    let mut black_cap_pos = Position::from_sfen("RRBBGGGGK/SS2p4/9/9/9/9/9/9/8k b P 1").unwrap();
+    assert!(!black_cap_pos.is_in_check(Color::White));
+    assert!(!black_cap_pos.can_declare_win());
+
+    let out = engine.search_fixed_depth_outcome(&mut black_cap_pos, 2);
+    let SearchOutcome::Completed {
+        score,
+        best_move: Some(bm),
+        ..
+    } = out
+    else {
+        panic!("expected Completed outcome, got {out:?}");
+    };
+    assert_eq!(score, 27_998);
+    assert_eq!(
+        bm.to().to_usi(),
+        "5b",
+        "Black must capture 5b to reach 28 points, got {}",
+        bm.to_usi()
+    );
+
+    // 3b. Capture final point for White (26 -> 27 points): 10 zone pcs = 26 pts + empty hand.
+    let mut white_cap_pos = Position::from_sfen("K8/9/9/9/9/9/9/4P2ss/kggggbbrr w - 1").unwrap();
+    assert!(!white_cap_pos.is_in_check(Color::Black));
+    assert!(!white_cap_pos.can_declare_win());
+
+    let out = engine.search_fixed_depth_outcome(&mut white_cap_pos, 2);
+    let SearchOutcome::Completed {
+        score,
+        best_move: Some(bm),
+        ..
+    } = out
+    else {
+        panic!("expected Completed outcome, got {out:?}");
+    };
+    assert_eq!(score, 27_998);
+    assert_eq!(
+        bm.to().to_usi(),
+        "5h",
+        "White must capture 5h to reach 27 points, got {}",
+        bm.to_usi()
+    );
+}
+
+#[test]
+fn entering_king_negamax_prevents_opponent_declaration_win() {
+    use tabula_shogi::Color;
+    use tabula_shogi::search::SearchOutcome;
+
+    let mut engine = SearchEngine::new(16).with_use_book(false);
+
+    // 1. Prevent opponent's immediate declaration win by giving check that drives White king out of enemy zone,
+    // rejecting a tempting undefended Rook capture outside the enemy zone (6a5b).
+    // White has k(9g) + 10 zone pcs (l8g,l9h,l8h, 3g, 2b, 1r, 1s = 22 pts) + 5p hand = 27 pts.
+    // Only S*8f (protected by G7f) checks k(9g) and forces 9g9f out of White's enemy zone.
+    let mut check_defense_pos =
+        Position::from_sfen("3K5/4r4/9/9/9/2G6/kl7/ll7/2gggbbrs b S5p 1").unwrap();
+    assert!(!check_defense_pos.is_in_check(Color::White));
+    assert!(!check_defense_pos.can_declare_win());
+
+    let out = engine.search_fixed_depth_outcome(&mut check_defense_pos, 2);
+    let SearchOutcome::Completed {
+        score,
+        best_move: Some(bm),
+        ..
+    } = out
+    else {
+        panic!("expected Completed outcome, got {out:?}");
+    };
+    assert_eq!(
+        bm.to_usi(),
+        "S*8f",
+        "Black must play S*8f check to prevent White declaration win rather than free 6a5b"
+    );
+    assert!(
+        score > -27_800,
+        "saving check must avoid declaration loss score, got {score}"
+    );
+
+    // 2. Prevent opponent's immediate declaration win by capturing an enemy-zone piece (6f6g,
+    // sacrificing Gold for protected Silver), rejecting a free Rook capture outside the enemy zone (9a8b).
+    let mut cap_defense_pos =
+        Position::from_sfen("K8/1r7/9/9/9/3G5/3s5/2g1g1sss/k3gbbr1 b 5p 1").unwrap();
+    assert!(!cap_defense_pos.is_in_check(Color::White));
+    assert!(!cap_defense_pos.can_declare_win());
+
+    let out = engine.search_fixed_depth_outcome(&mut cap_defense_pos, 2);
+    let SearchOutcome::Completed {
+        score,
+        best_move: Some(bm),
+        ..
+    } = out
+    else {
+        panic!("expected Completed outcome, got {out:?}");
+    };
+    assert_eq!(
+        bm.to_usi(),
+        "6f6g",
+        "Black must capture s(6g) in enemy zone rather than free r(8b) outside zone"
+    );
+    assert!(
+        score > -27_800,
+        "capturing White enemy-zone silver must avoid declaration loss, got {score}"
+    );
+}
+
+#[test]
+fn entering_king_shortest_win_preference_tt_and_aspiration_widening() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use tabula_shogi::Color;
+    use tabula_shogi::eval::{EvalMode, HalfKPEvaluator};
+    use tabula_shogi::search::{SearchEvent, SearchOutcome, TimeControl};
+
+    // Black King on 5e (rank 5) captures p(4d) then steps into rank 3 (4-ply declaration win: 27_996),
+    // while Black already has 12 zone pcs (28 pts).
+    // At depth 1..3, score is non-mate; at depth 4 (where AspirationWindow activates!),
+    // search discovers the 4-ply declaration win (MATE_SCORE - 4 = 27_996) and widens cleanly.
+    let mut two_step_pos =
+        Position::from_sfen("+R+R+B+BGGGG1/+S+S+P+P5/9/5p3/4K4/9/9/9/4k4 b - 1").unwrap();
+    assert!(!two_step_pos.is_in_check(Color::White));
+    assert!(!two_step_pos.can_declare_win());
+
+    let mut engine = SearchEngine::new(16).with_use_book(false);
+    let mut iter_scores = Vec::new();
+    let out = engine.search_with_events(
+        &mut two_step_pos,
+        &TimeControl {
+            depth: Some(5),
+            ..Default::default()
+        },
+        Arc::new(AtomicBool::new(false)),
+        |ev| {
+            if let SearchEvent::Iteration(info) = ev {
+                iter_scores.push((info.depth, info.score));
+            }
+        },
+    );
+    let SearchOutcome::Completed {
+        score,
+        best_move: Some(bm),
+        ..
+    } = out
+    else {
+        panic!("expected Completed outcome, got {out:?}");
+    };
+    assert!(
+        iter_scores.iter().any(|&(d, s)| d == 3 && s.abs() < 27_800),
+        "depth 3 must still be non-mate before depth 4 aspiration widening: {iter_scores:?}"
+    );
+    assert!(
+        iter_scores.iter().any(|&(d, s)| d == 4 && s == 27_996),
+        "depth 4 must transition cleanly through AspirationWindow to exact 27_996: {iter_scores:?}"
+    );
+    assert_eq!(score, 27_996);
+    assert_eq!(bm.from().map(|s| s.to_usi()).as_deref(), Some("5e"));
+    assert_eq!(
+        bm.to().rank(),
+        3,
+        "king must step from rank 5 (4) to rank 4 (3): {}",
+        bm.to_usi()
+    );
+
+    // Shortest-win preference + TT mate-distance consistency:
+    // Black King on 5d can enter rank 3 immediately (2-ply win: 27_998) OR wait a tempo and enter later (4-ply win: 27_996).
+    // Searching to depth 4 (reusing TT across iterations) must strictly prefer the 2-ply win (27_998).
+    let mut shortest_pos = Position::from_sfen("RRBBGGGG1/SS7/9/4K4/9/9/9/9/8k b 2P 1").unwrap();
+    let out_d4 = engine.search_fixed_depth_outcome(&mut shortest_pos, 4);
+    let SearchOutcome::Completed {
+        score: d4_score,
+        best_move: Some(d4_bm),
+        ..
+    } = out_d4
+    else {
+        panic!("expected Completed outcome, got {out_d4:?}");
+    };
+    assert_eq!(
+        d4_score, 27_998,
+        "must prefer 2-ply win (27_998) over slower 4-ply wins"
+    );
+    assert!(
+        d4_bm.to().is_promoted_zone(Color::Black),
+        "must choose immediate king entry, got {}",
+        d4_bm.to_usi()
+    );
+    let root_tt = engine
+        .tt
+        .probe(shortest_pos.hash)
+        .expect("root TT entry must be stored after completed entering-king search");
+    assert_eq!(root_tt.score, 27_998);
+    assert_eq!(root_tt.node_type, NodeType::Exact);
+    assert_eq!(root_tt.best_move, Some(d4_bm));
+
+    // HalfKP incremental accumulator lockstep during entering-king negamax/qsearch early returns:
+    let mut halfkp_eval = HalfKPEvaluator::new();
+    for (i, w) in halfkp_eval.output_weights.iter_mut().enumerate() {
+        let v = ((i as i32 * 37 + 17) % 89) - 44;
+        *w = if v == 0 { 11 } else { (v * 5) as i16 };
+    }
+    let mut halfkp_engine = SearchEngine::new(8)
+        .with_eval_mode(EvalMode::HalfKP(Arc::new(halfkp_eval)))
+        .with_use_book(false);
+    let mut halfkp_pos = Position::from_sfen("RRBBGGGG1/SS7/9/4K4/4l4/9/9/9/8k b 2P 1").unwrap();
+    let sfen_before = halfkp_pos.to_sfen();
+    let halfkp_out = halfkp_engine.search_fixed_depth_outcome(&mut halfkp_pos, 3);
+    assert_eq!(halfkp_pos.to_sfen(), sfen_before);
+    assert!(matches!(
+        halfkp_out,
+        SearchOutcome::Completed {
+            score: 27_998,
+            best_move: Some(bm),
+            ..
+        } if bm.to().is_promoted_zone(Color::Black)
+    ));
+}
+
+#[test]
+fn entering_king_qsearch_achieves_and_prevents_declaration_win_at_horizon() {
+    use tabula_shogi::search::{DfpnSolver, SearchOutcome};
+    use tabula_shogi::{Color, Move};
+
+    let mut engine = SearchEngine::new(16).with_use_book(false);
+
+    // 1. Achieving declaration win via leaf capture chain in qsearch (depth == 2):
+    // Black has 10 zone pcs (R,B,3G,2L,2S,N = 18 pts) + 9P hand = 27 pts (1 short of 28), King on 2d.
+    // Moving King into rank 3 (ply 0->1) -> White forced to move s(6i/4i) (ply 1->2, enters qsearch)
+    // -> Black captures 5g5h (G x b with check, SEE > 0, ply 2->3) -> White evades in quiescence_in_check (ply 3->4)
+    // -> Black reaches 32 pts in qsearch at ply 4 (qply 2) -> exact MATE_SCORE - 4 = 27_996.
+    let mut q_win_pos =
+        Position::from_sfen("R1BGGG3/LLSS5/N8/7K1/9/9/3lGl3/3pbp3/3sks3 b 9P 1").unwrap();
+    assert!(!q_win_pos.is_in_check(Color::White));
+    assert!(!q_win_pos.can_declare_win());
+
+    let mut solver = DfpnSolver::new(100_000);
+    let (is_mate, mate_mv) = solver.solve(&mut q_win_pos);
+    assert!(
+        !is_mate && mate_mv.is_none(),
+        "qsearch declaration horizon fixture must not be a checkmate"
+    );
+
+    let out_win = engine.search_fixed_depth_outcome(&mut q_win_pos, 2);
+    let SearchOutcome::Completed {
+        score: win_score,
+        best_move: Some(win_bm),
+        ..
+    } = out_win
+    else {
+        panic!("expected Completed outcome, got {out_win:?}");
+    };
+    assert_eq!(
+        win_score, 27_996,
+        "qsearch leaf capture-with-check declaration win at ply 4 must score MATE_SCORE - 4"
+    );
+    assert_eq!(win_bm.from().map(|s| s.to_usi()).as_deref(), Some("2d"));
+    assert!(
+        win_bm.to().is_promoted_zone(Color::Black),
+        "Black must step King from 2d into enemy zone to unlock qsearch declaration win, got {}",
+        win_bm.to_usi()
+    );
+
+    // 2. Preventing opponent's leaf capture-with-check declaration win in qsearch (depth == 1):
+    // White has k(8g) + 10 zone pcs (18 pts) + 8p hand = 26 pts (1 short of 27).
+    // If Black greedily captures the undefended Rook 8e9d, White enters qsearch at ply 1 (qply 0),
+    // plays 5c5b (g x B with check, SEE > 0) -> Black evades 5a5b -> White declares at ply 3 (qply 2) (-27_997).
+    // Black must capture g(5c) via 6d5c instead of taking the free Rook 8e9d.
+    let mut q_def_pos =
+        Position::from_sfen("3SKS3/3PBP3/3LgL3/r2G5/1S7/9/1k4nnn/5sll1/3gg1b1r b 8p 1").unwrap();
+    assert!(!q_def_pos.is_in_check(Color::White));
+    assert!(!q_def_pos.can_declare_win());
+
+    let out_def = engine.search_fixed_depth_outcome(&mut q_def_pos, 1);
+    let SearchOutcome::Completed {
+        score: def_score,
+        best_move: Some(def_bm),
+        ..
+    } = out_def
+    else {
+        panic!("expected Completed outcome, got {out_def:?}");
+    };
+    assert_eq!(
+        def_bm.to_usi(),
+        "6d5c",
+        "at depth 1, Black must see White's qsearch declaration threat and play 6d5c instead of free Rook 8e9d"
+    );
+    assert!(
+        def_score > -27_800,
+        "preventing White's qsearch declaration must avoid mate-loss score, got {def_score}"
+    );
+
+    // Independently verify that the greedy decoy capture 8e9d is legal and hands White a 2-ply declaration win.
+    let sfen_before_decoy = q_def_pos.to_sfen();
+    let decoy_mv = Move::from_usi("8e9d").unwrap();
+    assert!(MoveGenerator::generate_legal_moves(&mut q_def_pos).contains(&decoy_mv));
+    q_def_pos.do_move(decoy_mv);
+    let after_decoy_out = engine.search_fixed_depth_outcome(&mut q_def_pos, 2);
+    q_def_pos.undo_move();
+    assert_eq!(q_def_pos.to_sfen(), sfen_before_decoy);
+    assert!(matches!(
+        after_decoy_out,
+        SearchOutcome::Completed {
+            score: 27_998,
+            best_move: Some(bm),
+            ..
+        } if bm.to_usi() == "5c5b"
+    ));
+}
+
+#[test]
+fn entering_king_rfp_guard_at_non_pv_ply1_prevents_missing_declaration_win() {
+    use tabula_shogi::search::SearchOutcome;
+    use tabula_shogi::{Color, Move};
+
+    // Black has 10 zone pcs (2R, 2B, 3G, 2S, 1L = 26 pts) + 2P hand = 28 pts, King on 1d (1 step from zone).
+    // Black Silver on 8i can capture a hanging White Gold on 8h (~+1100 cp swing, high-SEE good capture), while
+    // White's Gold on 8h and King on 1i cannot check K(1c) or capture any enemy-zone piece.
+    // At depth 1, 8i8h wins and is stored as TT move; at depth 2 and 3, 8i8h is searched first (move_idx = 0)
+    // setting current_alpha well above static eval. When Black's quiet king entry 1d1c is then probed at
+    // ply = 1 (White to move, is_pv = false, depth = 1 or 2), White's static_eval (still holding the Gold)
+    // exceeds beta = -current_alpha by > 800 cp. Without the opp_king_in_enemy_zone guard in
+    // can_reverse_futility_prune, RFP would cut off at ply = 1 and Black would miss the 2-ply declaration win.
+    let mut pos = Position::from_sfen("RRBBGGGL1/SS7/9/8K/9/9/9/1g7/1S6k b 2P 1").unwrap();
+    assert!(!pos.is_in_check(Color::Black));
+    assert!(!pos.is_in_check(Color::White));
+    assert!(!pos.can_declare_win());
+
+    let decoy_cap = Move::from_usi("8i8h").unwrap();
+    let king_entry = Move::from_usi("1d1c").unwrap();
+    let legal = MoveGenerator::generate_legal_moves(&mut pos);
+    assert!(legal.contains(&decoy_cap));
+    assert!(legal.contains(&king_entry));
+
+    // Verify independently that the ply = 1 non-PV node after 1d1c satisfies the RFP margin condition
+    // against the score obtained by the greedy decoy capture 8i8h.
+    let engine = SearchEngine::new(16).with_use_book(false);
+    let mut after_cap = pos.clone();
+    after_cap.do_move(decoy_cap);
+    let cap_score_black = -engine.evaluate(&after_cap);
+    let mut after_entry = pos.clone();
+    after_entry.do_move(king_entry);
+    let entry_static_white = engine.evaluate(&after_entry);
+    let ply1_beta = -cap_score_black;
+    assert!(
+        entry_static_white - 2 * 120 >= ply1_beta,
+        "fixture must satisfy RFP margin at ply=1 depth=1..=2 (white_eval={entry_static_white}, beta={ply1_beta})"
+    );
+
+    // Depth 2 exercises ply=1 depth=1 non-PV RFP guard; Depth 3 exercises ply=1 depth=2 non-PV RFP guard.
+    for depth in [2u8, 3u8] {
+        let mut eng = SearchEngine::new(16).with_use_book(false);
+        let out = eng.search_fixed_depth_outcome(&mut pos, depth);
+        let SearchOutcome::Completed {
+            score,
+            best_move: Some(bm),
+            ..
+        } = out
+        else {
+            panic!("depth={depth}: expected Completed outcome, got {out:?}");
+        };
+        assert_eq!(
+            score, 27_998,
+            "depth={depth}: RFP guard at non-PV ply=1 must preserve 2-ply declaration win"
+        );
+        assert_eq!(bm.from().map(|s| s.to_usi()).as_deref(), Some("1d"));
+        assert!(
+            bm.to().is_promoted_zone(Color::Black),
+            "depth={depth}: Black must enter enemy zone rather than capture hanging Gold 8i8h, got {}",
+            bm.to_usi()
+        );
+    }
+}
+
+#[test]
+fn entering_king_forward_pruning_guards_preserve_see_lmp_and_qsearch_declaration_wins() {
+    use tabula_shogi::search::SearchOutcome;
+    use tabula_shogi::{Color, Move};
+
+    // 1. Negative-SEE non-checking capture at non-PV ply=2 (depth=2) in negamax:
+    // Black King is in enemy zone (1a) with 10 zone pcs (2B, 2R, G, 2S, 3+P = 26 pts) + 1P hand = 27 pts.
+    // Non-capture promotion decoy (e.g. R(7a) -> 7b+ Dragon, +300 cp, PROMOTION_BONUS) adds 0 declaration points
+    // and wins depths 1..=3, setting a high current_alpha at depth 4.
+    // Quiet setup 5f5g (searched with null window at ply=1 -> non-PV ply=2 depth=2) prepares the non-checking
+    // negative-SEE sacrifice 5g5h (G x immobile p defended by g(5i) & g(4i), SEE = -500 < -240) to reach 28 pts.
+    let mut see_pos =
+        Position::from_sfen("BBRRG1SSK/4+P4/2+P+P5/9/9/4G4/9/4p4/k3gg3 b P 1").unwrap();
+    assert!(!see_pos.is_in_check(Color::Black));
+    assert!(!see_pos.is_in_check(Color::White));
+    assert!(!see_pos.can_declare_win());
+
+    let mut eng_see = SearchEngine::new(16).with_use_book(false);
+    let out_see = eng_see.search_fixed_depth_outcome(&mut see_pos, 4);
+    let SearchOutcome::Completed {
+        score: see_score,
+        best_move: Some(see_bm),
+        ..
+    } = out_see
+    else {
+        panic!("expected Completed outcome for negamax SEE guard fixture, got {out_see:?}");
+    };
+    assert_eq!(
+        see_score, 27_996,
+        "negative-SEE capture at non-PV ply=2 must not be SEE-pruned when leading to declaration win"
+    );
+    assert_eq!(
+        see_bm.to_usi(),
+        "5f5g",
+        "Black must prepare 5g5h negative-SEE declaration capture instead of promotion decoy, got {}",
+        see_bm.to_usi()
+    );
+
+    // 2. Late quiet 10th-piece entry at non-PV ply=2 (depth=2, LMP limit=7) with us_king_in_enemy_zone == true:
+    // Black King on 1a (in enemy zone), 9 zone pcs (R, 2B, G, 2S, 3+P = 21 pts) + 2P hand = 23 pts.
+    // Dropping a hand pawn yields 10 zone pcs but only 23 pts (< 28). Black Dragon (+R) on 8e is blocked
+    // on file 8 by P(8d), so it must step quietly 8e9e (ply 0) -> 9e9c (ply 2, non-checking quiet 10th-piece
+    // entry on file 9 = generated past depth=2 LMP limit=7 -> 28 pts). Decoy 2c2d takes immobilized White l(2d).
+    let mut lmp_10th_pos =
+        Position::from_sfen("1RBBGSS+PK/2+P6/7+P1/1P5l1/1+R5p1/9/9/9/5k3 b 2P 1").unwrap();
+    assert!(!lmp_10th_pos.is_in_check(Color::Black));
+    assert!(!lmp_10th_pos.is_in_check(Color::White));
+    assert!(!lmp_10th_pos.can_declare_win());
+
+    // Confirm >= 7 legal moves precede 9e9c at ply=2 (verifying LMP would fire without us_king_in_enemy_zone guard).
+    let mut probe_10th = lmp_10th_pos.clone();
+    let d_step1 = Move::from_usi("8e9e").unwrap();
+    let w_step = Move::from_usi("4i3i").unwrap();
+    let d_step2 = Move::from_usi("9e9c").unwrap();
+    assert!(MoveGenerator::generate_legal_moves(&mut probe_10th).contains(&d_step1));
+    probe_10th.do_move(d_step1);
+    assert!(MoveGenerator::generate_legal_moves(&mut probe_10th).contains(&w_step));
+    probe_10th.do_move(w_step);
+    let ply2_10th_moves = MoveGenerator::generate_legal_moves(&mut probe_10th);
+    let tenth_entry_idx = ply2_10th_moves
+        .iter()
+        .position(|&m| m == d_step2)
+        .expect("9e9c must be legal at ply=2");
+    assert!(
+        tenth_entry_idx >= 7,
+        "9e9c must appear past depth=2 LMP limit (7), got idx={tenth_entry_idx}"
+    );
+
+    let mut eng_lmp_10th = SearchEngine::new(16).with_use_book(false);
+    let out_lmp_10th = eng_lmp_10th.search_fixed_depth_outcome(&mut lmp_10th_pos, 4);
+    let SearchOutcome::Completed {
+        score: tenth_score,
+        best_move: Some(tenth_bm),
+        ..
+    } = out_lmp_10th
+    else {
+        panic!("expected Completed outcome for LMP 10th-piece fixture, got {out_lmp_10th:?}");
+    };
+    assert_eq!(
+        tenth_score, 27_996,
+        "late quiet 10th-piece entry 9e9c at non-PV ply=2 must not be LMP-pruned"
+    );
+    assert_eq!(
+        tenth_bm.from().map(|s| s.to_usi()).as_deref(),
+        Some("8e"),
+        "Black must reposition Dragon from 8e to enter enemy zone instead of decoy 2c2d, got {}",
+        tenth_bm.to_usi()
+    );
+
+    // 3. Late quiet King entry at non-PV ply=2 (depth=2, LMP limit=7) with us_king_in_enemy_zone == false:
+    // Black has 12 zone pcs (2R, 2B, 4G, 4S = 28 pts, empty hand) and King on 9e (file 9 = generated LAST,
+    // well past depth=2 LMP limit=7). Decoy capture 2c2d captures immobilized White Lance on 2d (+350 cp)
+    // and wins depths 1..=3. At depth 4, quiet 9e9d (ply 0) -> quiet king entry 9d9c (ply 2, non-PV depth=2)
+    // must be preserved by !is_king_entering_enemy_zone(pos, mv).
+    let mut lmp_king_pos =
+        Position::from_sfen("RRBBGGGG1/SSSS5/7+P1/7l1/K6p1/9/9/9/k8 b - 1").unwrap();
+    assert!(!lmp_king_pos.is_in_check(Color::Black));
+    assert!(!lmp_king_pos.is_in_check(Color::White));
+    assert!(!lmp_king_pos.can_declare_win());
+
+    // Confirm >= 7 other legal moves exist before 9d9c at ply=2 (verifying LMP would fire without the guard).
+    let mut probe_king = lmp_king_pos.clone();
+    let step1 = Move::from_usi("9e9d").unwrap();
+    let white_wait = Move::from_usi("9i8i").unwrap();
+    let step2 = Move::from_usi("9d9c").unwrap();
+    assert!(MoveGenerator::generate_legal_moves(&mut probe_king).contains(&step1));
+    probe_king.do_move(step1);
+    assert!(MoveGenerator::generate_legal_moves(&mut probe_king).contains(&white_wait));
+    probe_king.do_move(white_wait);
+    let ply2_moves = MoveGenerator::generate_legal_moves(&mut probe_king);
+    let king_entry_idx = ply2_moves
+        .iter()
+        .position(|&m| m == step2)
+        .expect("9d9c must be legal at ply=2");
+    assert!(
+        king_entry_idx >= 7,
+        "9d9c must appear past depth=2 LMP limit (7), got idx={king_entry_idx}"
+    );
+
+    let mut eng_lmp_king = SearchEngine::new(16).with_use_book(false);
+    let out_lmp_king = eng_lmp_king.search_fixed_depth_outcome(&mut lmp_king_pos, 4);
+    let SearchOutcome::Completed {
+        score: king_score,
+        best_move: Some(king_bm),
+        ..
+    } = out_lmp_king
+    else {
+        panic!("expected Completed outcome for LMP king-entry fixture, got {out_lmp_king:?}");
+    };
+    assert_eq!(
+        king_score, 27_996,
+        "late quiet king entry 9d9c at non-PV ply=2 must not be LMP-pruned"
+    );
+    assert_eq!(
+        king_bm.from().map(|s| s.to_usi()).as_deref(),
+        Some("9e"),
+        "Black must advance King from 9e toward enemy zone instead of decoy 2c2d, got {}",
+        king_bm.to_usi()
+    );
+    assert_eq!(king_bm.to().rank(), 3);
+
+    // 4. Negative-SEE capture-with-check in qsearch at horizon (depth=2):
+    // Black King on 2d steps into enemy zone (2c) -> White forced to move -> at ply=2 (qsearch),
+    // Black sacrifices Rook 5f5h (SEE < 0, checking k(5i) defended by g(6i,4i)) to capture the 28th point
+    // and declare win at ply=4 (qply=2) -> exact MATE_SCORE - 4 = 27_996.
+    let mut q_neg_see_pos =
+        Position::from_sfen("RBBGGLSS1/SS7/9/7K1/9/4R4/9/4p4/3gkg3 b 5P 1").unwrap();
+    assert!(!q_neg_see_pos.is_in_check(Color::Black));
+    assert!(!q_neg_see_pos.is_in_check(Color::White));
+    assert!(!q_neg_see_pos.can_declare_win());
+
+    let mut eng_q = SearchEngine::new(16).with_use_book(false);
+    let out_q = eng_q.search_fixed_depth_outcome(&mut q_neg_see_pos, 2);
+    let SearchOutcome::Completed {
+        score: q_score,
+        best_move: Some(q_bm),
+        ..
+    } = out_q
+    else {
+        panic!("expected Completed outcome for qsearch negative-SEE fixture, got {out_q:?}");
+    };
+    assert_eq!(
+        q_score, 27_996,
+        "qsearch negative-SEE checking capture supplying 28th point must score MATE_SCORE - 4"
+    );
+    assert_eq!(q_bm.from().map(|s| s.to_usi()).as_deref(), Some("2d"));
+    assert!(
+        q_bm.to().is_promoted_zone(Color::Black),
+        "Black must step King into enemy zone to unlock negative-SEE qsearch declaration win, got {}",
+        q_bm.to_usi()
+    );
+}

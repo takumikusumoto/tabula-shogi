@@ -1,5 +1,6 @@
 use super::engine::{MATE_SCORE, SearchContext, SearchEngine};
 use super::ordering::MoveOrderer;
+use super::pruning::{is_king_at_enemy_zone_border, is_king_entering_enemy_zone};
 use crate::board::Position;
 use crate::movegen::MoveGenerator;
 use std::sync::atomic::Ordering;
@@ -42,6 +43,11 @@ fn quiescence_inner(
         return quiescence_in_check(engine, pos, alpha, beta, ply, qply, ctx);
     }
 
+    // 入玉宣言勝ち（27 点法）: 非王手時に自玉が敵陣 3 段目以内かを 1 分岐で検査し成立時は勝ちスコア返却
+    if pos.can_declare_win_not_in_check() {
+        return MATE_SCORE - (ply as i32);
+    }
+
     // 王手されていない通常局面: 静的評価（立合いスコア）
     let stand_pat = engine.evaluate_at_ply(pos, ply);
     if stand_pat >= beta {
@@ -62,12 +68,22 @@ fn quiescence_inner(
         scratch.scored.len()
     };
 
+    let us = pos.side_to_move;
+    let us_king_in_enemy_zone = pos.is_king_in_enemy_zone(us);
+    let us_king_at_zone_border = !us_king_in_enemy_zone && is_king_at_enemy_zone_border(pos, us);
+
     for idx in 0..move_len {
         let scored = MoveOrderer::pick_best(&mut engine.ply_move_scratch[ply].scored, idx);
         // SEE Pruning: score_tactical_into は SEE < 0 の駒取りに必ず負スコアを割り当てる
-        // pick_best は降順で返すため、最初の負スコア到達時点で残りの全手も SEE < 0
-        if scored.score < 0 {
-            break;
+        // pick_best は降順で返すため、最初の負スコア到達時点で残りの全手も SEE < 0。
+        // ただし自玉が入玉済み（27/28 点目の捨て駒捕獲あり）または自玉入玉捕獲時は抑止する。
+        if scored.score < 0 && !us_king_in_enemy_zone {
+            if !us_king_at_zone_border {
+                break;
+            }
+            if !is_king_entering_enemy_zone(pos, scored.mv) {
+                continue;
+            }
         }
 
         let Some(score) = engine.with_pseudo_legal_move(pos, scored.mv, ply + 1, |eng, p| {
@@ -232,5 +248,54 @@ mod tests {
         let score = run_qsearch_at(&mut eng, &mut pos, -INF, INF, 2, 0);
         assert_eq!(score, stand_pat);
         assert_eq!(eng.nodes(), 1);
+    }
+
+    #[test]
+    fn quiescence_returns_declaration_win_score_before_stand_pat_and_respects_in_check() {
+        // 1. 非王手で入玉宣言条件を満たす局面は MAX_QSEARCH_PLY 到達時でも 1 ノードで MATE_SCORE - ply を返す
+        let mut decl_pos = Position::from_sfen("RRBBGGGGK/SS7/9/9/9/9/9/9/8k b 2P 1").unwrap();
+        assert!(decl_pos.can_declare_win());
+        let mut eng = SearchEngine::new(2).with_use_book(false);
+        let score = run_qsearch_at(&mut eng, &mut decl_pos, -INF, INF, 5, MAX_QSEARCH_PLY);
+        assert_eq!(score, MATE_SCORE - 5);
+        assert_eq!(eng.nodes(), 1);
+
+        // 2. 駒数・点数を満たしていても王手中は宣言不可（quiescence_in_check へ入り即 1 ノード勝利にはならない）
+        let mut checked_pos = Position::from_sfen("RRBBGGGGK/SS6r/9/9/9/9/9/9/8k b 2P 1").unwrap();
+        assert!(checked_pos.is_in_check(crate::types::Color::Black));
+        assert!(!checked_pos.can_declare_win());
+        let mut eng_checked = SearchEngine::new(2).with_use_book(false);
+        let checked_score = run_qsearch_at(&mut eng_checked, &mut checked_pos, -INF, INF, 4, 0);
+        assert_ne!(checked_score, MATE_SCORE - 4);
+        assert!(
+            eng_checked.nodes() > 1,
+            "in-check position must enter quiescence_in_check rather than declaring in 1 node"
+        );
+    }
+
+    #[test]
+    fn quiescence_does_not_see_prune_negative_see_capture_supplying_declaration_win() {
+        // 先手玉 1a 入玉済み・敵陣 10 枚 (R,2B,2G,L,4S = 22 点) + 持ち駒 5P = 27 点（あと 1 点で 28 点）。
+        // 敵陣外の飛車 5f で後手の紐付き歩 5h を王手で取る手 (5f5h) は SEE < 0 だが、
+        // 王手回避後の次手で 28 点入玉宣言勝ちが成立するため SEE 枝刈りされずに MATE_SCORE - (ply + 2) を返す。
+        let mut pos = Position::from_sfen("RBBGGLSSK/SS7/9/9/9/4R4/9/4p4/3gkg3 b 5P 1").unwrap();
+        assert!(!pos.is_in_check(crate::types::Color::Black));
+        assert!(!pos.is_in_check(crate::types::Color::White));
+        assert!(!pos.can_declare_win());
+
+        let sac_mv = Move::from_usi("5f5h").unwrap();
+        assert!(MoveGenerator::generate_legal_moves(&mut pos).contains(&sac_mv));
+        assert!(
+            super::super::see::SEE::evaluate(&pos, sac_mv) < 0,
+            "5f5h must have strictly negative SEE so it exercises the qsearch SEE-pruning guard"
+        );
+
+        let mut eng = SearchEngine::new(2).with_use_book(false);
+        let score = run_qsearch_at(&mut eng, &mut pos, -INF, INF, 4, 0);
+        assert_eq!(
+            score,
+            MATE_SCORE - 6,
+            "negative-SEE checking capture supplying 28th point must not be SEE-pruned in qsearch"
+        );
     }
 }

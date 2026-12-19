@@ -4034,3 +4034,406 @@ fn max_faults_cli_and_fail_closed_early_stop_preserve_reproducible_diagnostics()
     assert!(sum_par.total_faults >= 1);
     assert_eq!(dropped_par.load(Ordering::Relaxed), 8);
 }
+
+#[test]
+fn arbiter_verifies_bestmove_win_and_reports_declaration_win_in_text_and_json() {
+    use tabula_shogi::arena::usi_match::TerminationStats;
+    use tabula_shogi::movegen::MoveGenerator;
+
+    let mut cfg = base_test_config(
+        SearchControl::Fischer {
+            tc_ms: 1000,
+            inc_ms: 0,
+        },
+        0,
+        20,
+        1,
+    );
+    cfg.overhead_ms = 50;
+
+    let valid_black_sfen = "K4+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B3P 1";
+    let invalid_black_27pt_sfen = "K4+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B2P 1";
+    let invalid_black_check_sfen = "Kr3+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B3P 1";
+    let valid_white_sfen = "K8/9/9/9/9/9/3pp4/2ssgg3/+s+n+l+p4k w 2r1b2p 1";
+
+    // 1a. Valid `bestmove win` by Black (Test engine) -> normal BlackWin, DeclarationWin, no fault
+    let mut base = FaultInjectingMockSession::new(vec![]);
+    let mut test = FaultInjectingMockSession::new(vec![TimedStep {
+        lines: vec![
+            Ok("info score mate +".to_string()),
+            Ok("bestmove win".to_string()),
+        ],
+        elapsed: Some(Duration::from_millis(5)),
+    }]);
+    let res_b = play_game_from_position(
+        &cfg,
+        0,
+        1,
+        0,
+        Color::Black,
+        Position::from_sfen(valid_black_sfen).unwrap(),
+        &[],
+        &mut base,
+        &mut test,
+    );
+    assert_eq!(res_b.outcome, GameOutcome::BlackWin);
+    assert_eq!(res_b.reason, TerminationReason::DeclarationWin);
+    assert_eq!(res_b.reason.as_str(), "declaration_win");
+    assert!(!res_b.reason.requires_session_restart());
+    assert_eq!(res_b.offending_engine, None);
+    assert_eq!(res_b.fault, None);
+
+    // 1b. Valid `bestmove win` by White (Baseline engine) -> normal WhiteWin, DeclarationWin, no fault
+    let mut base = FaultInjectingMockSession::new(vec![TimedStep {
+        lines: vec![
+            Ok("info score mate +".to_string()),
+            Ok("bestmove win".to_string()),
+        ],
+        elapsed: Some(Duration::from_millis(5)),
+    }]);
+    let mut test = FaultInjectingMockSession::new(vec![]);
+    let res_w = play_game_from_position(
+        &cfg,
+        0,
+        2,
+        0,
+        Color::Black,
+        Position::from_sfen(valid_white_sfen).unwrap(),
+        &[],
+        &mut base,
+        &mut test,
+    );
+    assert_eq!(res_w.outcome, GameOutcome::WhiteWin);
+    assert_eq!(res_w.reason, TerminationReason::DeclarationWin);
+    assert_eq!(res_w.offending_engine, None);
+    assert_eq!(res_w.fault, None);
+
+    // 2. Invalid `bestmove win` (startpos, 27-pt Black, in-check Black) -> IllegalMove fault forfeit
+    for (label, sfen, test_color, expected_offender, expected_outcome) in [
+        (
+            "startpos false declaration by test",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+            Color::Black,
+            EngineSide::Test,
+            GameOutcome::WhiteWin,
+        ),
+        (
+            "27-pt black false declaration by baseline",
+            invalid_black_27pt_sfen,
+            Color::White,
+            EngineSide::Baseline,
+            GameOutcome::WhiteWin,
+        ),
+        (
+            "in-check black false declaration by test",
+            invalid_black_check_sfen,
+            Color::Black,
+            EngineSide::Test,
+            GameOutcome::WhiteWin,
+        ),
+    ] {
+        let step = TimedStep {
+            lines: vec![Ok("bestmove win".to_string())],
+            elapsed: Some(Duration::from_millis(5)),
+        };
+        let (mut base, mut test) = match expected_offender {
+            EngineSide::Test => (
+                FaultInjectingMockSession::new(vec![]),
+                FaultInjectingMockSession::new(vec![step]),
+            ),
+            EngineSide::Baseline => (
+                FaultInjectingMockSession::new(vec![step]),
+                FaultInjectingMockSession::new(vec![]),
+            ),
+        };
+        let res = play_game_from_position(
+            &cfg,
+            0,
+            1,
+            0,
+            test_color,
+            Position::from_sfen(sfen).unwrap(),
+            &[],
+            &mut base,
+            &mut test,
+        );
+        assert_eq!(res.outcome, expected_outcome, "{label}");
+        assert_eq!(res.reason, TerminationReason::IllegalMove, "{label}");
+        assert_eq!(res.offending_engine, Some(expected_offender), "{label}");
+        assert!(
+            res.fault.is_some(),
+            "{label}: fault record must be populated"
+        );
+    }
+
+    // 3. Malformed `bestmove win` lines with trailing tokens -> ProtocolError fault
+    for bad_win_line in [
+        "bestmove win ponder 1i2i",
+        "bestmove win ponder",
+        "bestmove win extra",
+    ] {
+        let mut base = FaultInjectingMockSession::new(vec![]);
+        let mut test = FaultInjectingMockSession::new(vec![TimedStep {
+            lines: vec![Ok(bad_win_line.to_string())],
+            elapsed: Some(Duration::from_millis(5)),
+        }]);
+        let res = play_game_from_position(
+            &cfg,
+            0,
+            1,
+            0,
+            Color::Black,
+            Position::from_sfen(valid_black_sfen).unwrap(),
+            &[],
+            &mut base,
+            &mut test,
+        );
+        assert_eq!(
+            res.reason,
+            TerminationReason::ProtocolError,
+            "expected ProtocolError for '{bad_win_line}'"
+        );
+        assert_eq!(res.outcome, GameOutcome::WhiteWin);
+        assert_eq!(res.offending_engine, Some(EngineSide::Test));
+        assert!(res.fault.is_some());
+    }
+
+    // 4. Non-declaring engine on valid 27-pt position continues normally (no auto-adjudication)
+    let mut non_decl_pos = Position::from_sfen(valid_black_sfen).unwrap();
+    let black_legal_mv = MoveGenerator::generate_legal_moves(&mut non_decl_pos)
+        .into_iter()
+        .next()
+        .expect("must have at least one legal move");
+    let mut base = FaultInjectingMockSession::new(vec![TimedStep {
+        lines: vec![Ok("bestmove resign".to_string())],
+        elapsed: Some(Duration::from_millis(5)),
+    }]);
+    let mut test = FaultInjectingMockSession::new(vec![TimedStep {
+        lines: vec![Ok(format!("bestmove {}", black_legal_mv.to_usi()))],
+        elapsed: Some(Duration::from_millis(5)),
+    }]);
+    let res_no_auto = play_game_from_position(
+        &cfg,
+        0,
+        1,
+        0,
+        Color::Black,
+        Position::from_sfen(valid_black_sfen).unwrap(),
+        &[],
+        &mut base,
+        &mut test,
+    );
+    assert_eq!(res_no_auto.outcome, GameOutcome::BlackWin);
+    assert_eq!(
+        res_no_auto.reason,
+        TerminationReason::Resign,
+        "arbiter must not auto-adjudicate declaration win when engine plays a normal move"
+    );
+    assert_eq!(res_no_auto.plies, 1);
+    assert_eq!(res_no_auto.offending_engine, None);
+
+    // 5. Clock timeout still beats `bestmove win` if elapsed exceeds budget
+    let mut base = FaultInjectingMockSession::new(vec![]);
+    let mut test = FaultInjectingMockSession::new(vec![TimedStep {
+        lines: vec![Ok("bestmove win".to_string())],
+        elapsed: Some(Duration::from_millis(1200)), // exceeds 1000ms + 50ms overhead
+    }]);
+    let res_to = play_game_from_position(
+        &cfg,
+        0,
+        1,
+        0,
+        Color::Black,
+        Position::from_sfen(valid_black_sfen).unwrap(),
+        &[],
+        &mut base,
+        &mut test,
+    );
+    assert_eq!(res_to.reason, TerminationReason::Timeout);
+    assert_eq!(res_to.offending_engine, Some(EngineSide::Test));
+
+    // 6. Max-plies draw takes precedence over declaration when max_plies is already reached
+    let mut max_cfg = cfg.clone();
+    max_cfg.max_plies = 0;
+    let mut base = FaultInjectingMockSession::new(vec![]);
+    let mut test = FaultInjectingMockSession::new(vec![]);
+    let res_max = play_game_from_position(
+        &max_cfg,
+        0,
+        1,
+        0,
+        Color::Black,
+        Position::from_sfen(valid_black_sfen).unwrap(),
+        &[],
+        &mut base,
+        &mut test,
+    );
+    assert_eq!(res_max.outcome, GameOutcome::Draw);
+    assert_eq!(res_max.reason, TerminationReason::MaxPliesDraw);
+
+    // 7. TerminationStats, format_summary, and serialize_summary_json include `declaration_win`
+    let mut stats = TerminationStats::default();
+    stats.record(TerminationReason::DeclarationWin, None);
+    stats.record(TerminationReason::Resign, None);
+    assert_eq!(stats.declaration_win, 1);
+    assert_eq!(stats.resign, 1);
+    assert_eq!(stats.total_games(), 2);
+    assert_eq!(stats.total_faults(), 0);
+
+    let summary = UsiMatchSummary {
+        pairs_completed: 1,
+        total_games: 2,
+        wins: 1,
+        losses: 1,
+        draws: 0,
+        pairs: PairBreakdown {
+            ww: 0,
+            wd: 0,
+            wl: 1,
+            dd: 0,
+            ld: 0,
+            ll: 0,
+        },
+        sprt: SprtSummary {
+            enabled: false,
+            status: Some(SprtStatus::Continue),
+            llr: Some(0.0),
+            lower_bound: Some(-2.944),
+            upper_bound: Some(2.944),
+            evaluated_games: 2,
+            min_games: 0,
+            accepted: false,
+            elo0: 0.0,
+            elo1: 5.0,
+            alpha: 0.05,
+            beta: 0.05,
+        },
+        stopped_early: false,
+        fault_limit_reached: false,
+        terminations: stats,
+        total_faults: 0,
+        faults: Vec::new(),
+        games: vec![res_b, res_w],
+    };
+
+    let text = format_summary(&cfg, &summary);
+    assert!(
+        text.contains("declaration_win=1"),
+        "text summary must include declaration_win=1:\n{text}"
+    );
+    assert!(
+        text.contains("illegal=0 protocol=0 timeout=0 crash=0"),
+        "text summary must preserve existing fault substring:\n{text}"
+    );
+
+    let json = serialize_summary_json(&cfg, &summary);
+    let parsed = parse_json_strict(&json).expect("JSON summary must remain valid RFC 8259 JSON");
+    let terms = parsed.get("terminations");
+    assert_eq!(terms.get("declaration_win").as_f64(), 1.0);
+    assert_eq!(terms.get("resign").as_f64(), 1.0);
+    assert_eq!(terms.get("checkmate").as_f64(), 0.0);
+    assert_eq!(terms.get("illegal_move").as_f64(), 0.0);
+    assert_eq!(terms.get("protocol_error").as_f64(), 0.0);
+    assert_eq!(terms.get("timeout").as_f64(), 0.0);
+    assert_eq!(terms.get("crash").as_f64(), 0.0);
+    assert_eq!(terms.get("perpetual_check_forfeit").as_f64(), 0.0);
+    assert_eq!(terms.get("repetition_draw").as_f64(), 0.0);
+    assert_eq!(terms.get("max_plies_draw").as_f64(), 0.0);
+    assert_eq!(parsed.get("total_faults").as_f64(), 0.0);
+}
+
+#[test]
+fn arbiter_enforces_official_termination_priority_order() {
+    use tabula_shogi::movegen::MoveGenerator;
+    use tabula_shogi::types::Move;
+
+    let mut cfg = base_test_config(
+        SearchControl::Fischer {
+            tc_ms: 1000,
+            inc_ms: 0,
+        },
+        0,
+        1, // max_plies = 1
+        1,
+    );
+    cfg.overhead_ms = 50;
+
+    // 1. Checkmate delivered on the final allowed ply (ply 1 of max_plies=1) beats MaxPliesDraw.
+    let mut base = FaultInjectingMockSession::new(vec![]);
+    let mut test = FaultInjectingMockSession::new(vec![TimedStep {
+        lines: vec![Ok("bestmove G*5b".to_string())],
+        elapsed: Some(Duration::from_millis(5)),
+    }]);
+    let res_mate = play_game_from_position(
+        &cfg,
+        0,
+        1,
+        0,
+        Color::Black,
+        Position::from_sfen("4k4/9/4P4/9/9/9/9/9/4K4 b G 1").unwrap(),
+        &[],
+        &mut base,
+        &mut test,
+    );
+    assert_eq!(res_mate.outcome, GameOutcome::BlackWin);
+    assert_eq!(
+        res_mate.reason,
+        TerminationReason::Checkmate,
+        "Checkmate delivered on the final allowed ply must beat MaxPliesDraw"
+    );
+    assert_eq!(res_mate.plies, 1);
+
+    // 2. 4-fold repetition beats MaxPliesDraw and DeclarationWin.
+    let mut rep_pos =
+        Position::from_sfen("K4+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B3P 1").unwrap();
+    for _ in 0..3 {
+        for usi in ["9a8a", "1i2i", "8a9a", "2i1i"] {
+            let mv = Move::from_usi(usi).unwrap();
+            assert!(MoveGenerator::generate_legal_moves(&mut rep_pos).contains(&mv));
+            rep_pos.do_move(mv);
+        }
+    }
+    assert_eq!(rep_pos.repetition_count(), 4);
+    assert!(rep_pos.can_declare_win());
+    let mut base = FaultInjectingMockSession::new(vec![]);
+    let mut test = FaultInjectingMockSession::new(vec![]);
+    let res_rep = play_game_from_position(
+        &cfg,
+        0,
+        2,
+        0,
+        Color::Black,
+        rep_pos,
+        &[],
+        &mut base,
+        &mut test,
+    );
+    assert_eq!(res_rep.outcome, GameOutcome::Draw);
+    assert_eq!(
+        res_rep.reason,
+        TerminationReason::RepetitionDraw,
+        "4-fold repetition must beat MaxPliesDraw and DeclarationWin"
+    );
+
+    // 3. Checkmate (no legal moves) beats DeclarationWin.
+    let mut no_moves_cfg = cfg.clone();
+    no_moves_cfg.max_plies = 10;
+    let mut no_moves_pos = Position::from_sfen("KRRBBPPPP/NNNNLLLLP/9/9/9/9/9/9/8k b - 1").unwrap();
+    assert!(no_moves_pos.can_declare_win());
+    assert!(MoveGenerator::generate_legal_moves(&mut no_moves_pos).is_empty());
+    let mut base = FaultInjectingMockSession::new(vec![]);
+    let mut test = FaultInjectingMockSession::new(vec![]);
+    let res_no_moves = play_game_from_position(
+        &no_moves_cfg,
+        0,
+        3,
+        0,
+        Color::Black,
+        no_moves_pos,
+        &[],
+        &mut base,
+        &mut test,
+    );
+    assert_eq!(res_no_moves.outcome, GameOutcome::WhiteWin);
+    assert_eq!(res_no_moves.reason, TerminationReason::Checkmate);
+}

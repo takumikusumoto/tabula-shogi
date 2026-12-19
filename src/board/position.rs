@@ -441,6 +441,111 @@ impl Position {
         }
     }
 
+    /// 指定手番の玉が敵陣 3 段目以内（先手 1–3 段 / 後手 7–9 段）にいるか
+    #[inline(always)]
+    pub fn is_king_in_enemy_zone(&self, color: Color) -> bool {
+        self.king_sq[color.index()].is_some_and(|ksq| ksq.is_promoted_zone(color))
+    }
+
+    /// 公式 27 点法（CSA/WCSC 準拠）による入玉宣言勝ち判定（呼び出し側で非王手を確認済みの場合向け高速版）
+    ///
+    /// 非入玉局面では自玉の敵陣判定 1 分岐のみで即座に `false` を返し、
+    /// 27 マスの駒数・点数集計は `#[inline(never)]` へ分離して探索ホットパスの L1i 肥大を防ぐ。
+    #[inline(always)]
+    pub fn can_declare_win_not_in_check(&self) -> bool {
+        let us = self.side_to_move;
+        let Some(ksq) = self.king_sq[us.index()] else {
+            return false;
+        };
+        if !ksq.is_promoted_zone(us) {
+            return false;
+        }
+        self.meets_declaration_piece_and_point_requirements(us)
+    }
+
+    /// 公式 27 点法（CSA/WCSC 準拠）による入玉宣言勝ち判定（純粋局面状態判定）
+    ///
+    /// 条件:
+    /// 1. 手番側の玉が盤上に存在し、敵陣 3 段目以内（先手 1–3 段 / 後手 7–9 段）にいる
+    /// 2. 手番側の玉に王手がかかっていない（合法手の有無は不問）
+    /// 3. 敵陣 3 段目以内の玉以外の自駒が 10 枚以上（成駒含む、持ち駒・敵陣外の駒は除く）
+    /// 4. 敵陣 3 段目以内の玉以外の自駒＋持ち駒の合計点が先手 28 点以上／後手 27 点以上
+    ///    （大駒: 飛・角・竜・馬 = 5 点、小駒 = 1 点、玉 = 0 点）
+    pub fn can_declare_win(&self) -> bool {
+        let us = self.side_to_move;
+        let Some(ksq) = self.king_sq[us.index()] else {
+            return false;
+        };
+        if !ksq.is_promoted_zone(us) {
+            return false;
+        }
+        if self.attacks_to(ksq, us.opposite()) {
+            return false;
+        }
+        self.meets_declaration_piece_and_point_requirements(us)
+    }
+
+    #[inline(never)]
+    fn meets_declaration_piece_and_point_requirements(&self, us: Color) -> bool {
+        let (rank_start, rank_end) = match us {
+            Color::Black => (0usize, 3usize),
+            Color::White => (6usize, 9usize),
+        };
+
+        let mut zone_count: u32 = 0;
+        let mut points: u32 = 0;
+        for file in 0..9usize {
+            let base = file * 9;
+            for rank in rank_start..rank_end {
+                if let Some(piece) = self.board[base + rank]
+                    && piece.color == us
+                    && piece.piece_type != PieceType::King
+                {
+                    zone_count += 1;
+                    points += match piece.piece_type {
+                        PieceType::Bishop
+                        | PieceType::Rook
+                        | PieceType::Horse
+                        | PieceType::Dragon => 5,
+                        _ => 1,
+                    };
+                }
+            }
+        }
+
+        if zone_count < 10 {
+            return false;
+        }
+
+        const MINOR_HAND_PIECES: [PieceType; 5] = [
+            PieceType::Pawn,
+            PieceType::Lance,
+            PieceType::Knight,
+            PieceType::Silver,
+            PieceType::Gold,
+        ];
+        const MAJOR_HAND_PIECES: [PieceType; 2] = [PieceType::Bishop, PieceType::Rook];
+
+        let hand = &self.hand[us.index()];
+        let minor_hand: u32 = MINOR_HAND_PIECES
+            .iter()
+            .filter_map(|pt| pt.hand_index())
+            .map(|idx| u32::from(hand[idx]))
+            .sum();
+        let major_hand: u32 = MAJOR_HAND_PIECES
+            .iter()
+            .filter_map(|pt| pt.hand_index())
+            .map(|idx| u32::from(hand[idx]) * 5)
+            .sum();
+        points += minor_hand + major_hand;
+
+        let required = match us {
+            Color::Black => 28,
+            Color::White => 27,
+        };
+        points >= required
+    }
+
     /// 指し手を適用 (do_move)
     pub fn do_move(&mut self, mv: Move) {
         let keys = get_zobrist_keys();

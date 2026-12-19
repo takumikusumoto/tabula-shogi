@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 pub enum TerminationReason {
     Checkmate,
     Resign,
+    DeclarationWin,
     IllegalMove,
     ProtocolError,
     Timeout,
@@ -37,6 +38,7 @@ impl TerminationReason {
         match self {
             Self::Checkmate => "checkmate",
             Self::Resign => "resign",
+            Self::DeclarationWin => "declaration_win",
             Self::IllegalMove => "illegal_move",
             Self::ProtocolError => "protocol_error",
             Self::Timeout => "timeout",
@@ -67,6 +69,13 @@ pub enum GameOutcome {
 }
 
 impl GameOutcome {
+    pub fn win_for(side: Color) -> Self {
+        match side {
+            Color::Black => Self::BlackWin,
+            Color::White => Self::WhiteWin,
+        }
+    }
+
     pub fn loss_for(side: Color) -> Self {
         match side {
             Color::Black => Self::WhiteWin,
@@ -195,6 +204,7 @@ impl EngineFaultCounts {
             TerminationReason::PerpetualCheckForfeit => self.perpetual_check_forfeit += 1,
             TerminationReason::Checkmate
             | TerminationReason::Resign
+            | TerminationReason::DeclarationWin
             | TerminationReason::RepetitionDraw
             | TerminationReason::MaxPliesDraw => {}
         }
@@ -206,6 +216,7 @@ impl EngineFaultCounts {
 pub struct TerminationStats {
     pub checkmate: usize,
     pub resign: usize,
+    pub declaration_win: usize,
     pub illegal_move: usize,
     pub protocol_error: usize,
     pub timeout: usize,
@@ -222,6 +233,7 @@ impl TerminationStats {
         match reason {
             TerminationReason::Checkmate => self.checkmate += 1,
             TerminationReason::Resign => self.resign += 1,
+            TerminationReason::DeclarationWin => self.declaration_win += 1,
             TerminationReason::IllegalMove => self.illegal_move += 1,
             TerminationReason::ProtocolError => self.protocol_error += 1,
             TerminationReason::Timeout => self.timeout += 1,
@@ -241,6 +253,7 @@ impl TerminationStats {
     pub fn total_games(&self) -> usize {
         self.checkmate
             + self.resign
+            + self.declaration_win
             + self.illegal_move
             + self.protocol_error
             + self.timeout
@@ -498,6 +511,7 @@ pub fn parse_strict_usi_move(token: &str) -> Option<Move> {
 
 enum BestMoveResponse<'a> {
     Resign,
+    Win,
     Move(&'a str),
 }
 
@@ -505,8 +519,9 @@ fn parse_bestmove_line(line: &str) -> Result<BestMoveResponse<'_>, String> {
     let tokens: Vec<&str> = line.split_whitespace().collect();
     match tokens.as_slice() {
         ["bestmove", "resign"] => Ok(BestMoveResponse::Resign),
+        ["bestmove", "win"] => Ok(BestMoveResponse::Win),
         ["bestmove", mv_tok] => Ok(BestMoveResponse::Move(mv_tok)),
-        ["bestmove", mv_tok, "ponder", _ponder_tok] if *mv_tok != "resign" => {
+        ["bestmove", mv_tok, "ponder", _ponder_tok] if *mv_tok != "resign" && *mv_tok != "win" => {
             Ok(BestMoveResponse::Move(mv_tok))
         }
         _ => Err(format!("Malformed bestmove line: '{line}'")),
@@ -972,6 +987,23 @@ pub fn play_game_from_position(
                     TerminationReason::Resign,
                     ply,
                 );
+            }
+            Ok(BestMoveResponse::Win) => {
+                if pos.can_declare_win() {
+                    return meta.normal(
+                        GameOutcome::win_for(side_to_move),
+                        TerminationReason::DeclarationWin,
+                        ply,
+                    );
+                }
+                let stderr_tail = session.stderr_tail();
+                return meta.fault(make_turn_fault(
+                    TerminationReason::IllegalMove,
+                    "Invalid entering-king win declaration (27-point rule not satisfied)"
+                        .to_string(),
+                    pos.to_sfen(),
+                    stderr_tail,
+                ));
             }
             Ok(BestMoveResponse::Move(tok)) => tok,
             Err(detail) => {

@@ -50,6 +50,7 @@ fn test_halfkp_autonomous_loop_single_iteration() {
             candidate_ckpt_path: cand_ckpt_path.clone(),
             summary_path: summary_path.clone(),
         },
+        ..Default::default()
     };
 
     assert!(SelfImprovementLoop::run(&config).is_ok());
@@ -163,6 +164,7 @@ fn test_halfkp_loop_memory_release_and_checkpoint_continuation() {
             candidate_ckpt_path: cand_ckpt_path.clone(),
             summary_path: summary_path.clone(),
         },
+        ..Default::default()
     };
 
     assert!(SelfImprovementLoop::run(&config).is_ok());
@@ -220,6 +222,7 @@ fn test_halfkp_loop_fails_closed_on_corrupt_checkpoint() {
             candidate_ckpt_path: cand_ckpt_path,
             summary_path: ws.file_path("summary.csv"),
         },
+        ..Default::default()
     };
 
     let res = SelfImprovementLoop::run(&config);
@@ -261,6 +264,7 @@ fn test_halfkp_loop_rejects_best_and_checkpoint_path_collision() {
             candidate_ckpt_path: shared_alias,
             summary_path: ws.file_path("summary.csv"),
         },
+        ..Default::default()
     };
 
     let res = SelfImprovementLoop::run(&config);
@@ -439,6 +443,7 @@ fn test_halfkp_loop_fails_closed_on_unwritable_deep_pool() {
             candidate_ckpt_path: ws.file_path("cand_ckpt.bin"),
             summary_path: ws.file_path("summary.csv"),
         },
+        ..Default::default()
     };
 
     let res = SelfImprovementLoop::run(&config);
@@ -953,20 +958,38 @@ fn test_loop_cli_selfplay_nodes_parsing_validation_and_14_col_csv() {
     assert_eq!(default_cfg.arena.selfplay_nodes, None);
 
     let to_args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-    let LoopCliAction::Run(space_cfg) =
-        parse_loop_cli_args(&to_args(&["--selfplay-nodes", "5000"]))
-            .expect("space-separated --selfplay-nodes must parse")
-    else {
+    // Fail-closed guard (#48): --selfplay-nodes without explicit --relabel-depth must be rejected.
+    let missing_depth_err = parse_loop_cli_args(&to_args(&["--selfplay-nodes", "5000"]))
+        .expect_err("--selfplay-nodes without --relabel-depth must fail closed");
+    assert!(
+        missing_depth_err.contains("--relabel-depth"),
+        "error must explain required --relabel-depth, got: {missing_depth_err}"
+    );
+    assert!(
+        parse_loop_cli_args(&to_args(&["--selfplay-nodes=7500"])).is_err(),
+        "inline --selfplay-nodes without --relabel-depth must fail closed"
+    );
+
+    let LoopCliAction::Run(space_cfg) = parse_loop_cli_args(&to_args(&[
+        "--selfplay-nodes",
+        "5000",
+        "--relabel-depth",
+        "4",
+    ]))
+    .expect("space-separated --selfplay-nodes with explicit --relabel-depth must parse") else {
         panic!("expected Run action");
     };
     assert_eq!(space_cfg.arena.selfplay_nodes, Some(5_000));
+    assert_eq!(space_cfg.training.relabel_depth, Some(4));
 
-    let LoopCliAction::Run(inline_cfg) = parse_loop_cli_args(&to_args(&["--selfplay-nodes=7500"]))
-        .expect("inline --selfplay-nodes=N must parse")
+    let LoopCliAction::Run(inline_cfg) =
+        parse_loop_cli_args(&to_args(&["--selfplay-nodes=7500", "--relabel-depth=4"]))
+            .expect("inline --selfplay-nodes=N with explicit --relabel-depth=D must parse")
     else {
         panic!("expected Run action");
     };
     assert_eq!(inline_cfg.arena.selfplay_nodes, Some(7_500));
+    assert_eq!(inline_cfg.training.relabel_depth, Some(4));
 
     let bin = env!("CARGO_BIN_EXE_tabula-shogi");
     for (label, extra_args) in [
@@ -980,6 +1003,14 @@ fn test_loop_cli_selfplay_nodes_parsing_validation_and_14_col_csv() {
         ("selfplay-nodes empty space", &["--selfplay-nodes", ""][..]),
         ("selfplay-nodes empty inline", &["--selfplay-nodes="][..]),
         ("selfplay-nodes missing value", &["--selfplay-nodes"][..]),
+        (
+            "selfplay-nodes without explicit relabel-depth",
+            &["--selfplay-nodes", "5000"][..],
+        ),
+        (
+            "selfplay-nodes inline without explicit relabel-depth",
+            &["--selfplay-nodes=5000"][..],
+        ),
     ] {
         let output = Command::new(bin)
             .arg("loop")
@@ -1071,6 +1102,638 @@ fn test_loop_cli_selfplay_nodes_parsing_validation_and_14_col_csv() {
         stdout.contains("FixedNodes(300"),
         "selfplay batch must run in FixedNodes(300) mode, got:\n{stdout}"
     );
+
+    let csv = fs::read_to_string(&summary_path).expect("summary.csv must exist");
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 2, "summary.csv must have header + 1 row");
+    assert_eq!(
+        lines[0],
+        "generation,timestamp,champion_mode,duration_secs,dataset_size,relabel_count,init_mse,final_mse,reduction_pct,match_games,win_rate,elo_diff,sprt_status,promoted",
+        "summary.csv header must keep exact 14-column schema"
+    );
+    assert_eq!(
+        lines[1].split(',').count(),
+        14,
+        "summary.csv data row must keep exact 14-column schema"
+    );
+}
+
+#[test]
+fn test_loop_cli_replay_window_e2e_preserves_files_and_14_col_csv() {
+    use std::process::Command;
+    use tabula_shogi::selfplay::dataset::DatasetHandler;
+
+    let bin = env!("CARGO_BIN_EXE_tabula-shogi");
+
+    // Invalid --replay-window inputs must fail closed without warning fallbacks.
+    for (label, extra_args) in [
+        ("replay-window negative", &["--replay-window", "-1"][..]),
+        ("replay-window non-numeric", &["--replay-window", "abc"][..]),
+        ("replay-window empty space", &["--replay-window", ""][..]),
+        ("replay-window empty inline", &["--replay-window="][..]),
+        ("replay-window missing value", &["--replay-window"][..]),
+    ] {
+        let output = Command::new(bin)
+            .arg("loop")
+            .args(extra_args)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn binary for case '{label}': {e}"));
+        assert!(
+            !output.status.success(),
+            "case '{label}' ({extra_args:?}) must fail closed"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("Warning:"),
+            "case '{label}' must not use warning fallback, got stderr: {stderr}"
+        );
+    }
+
+    // Seed pre-existing main & deep TSV files with known head entries to verify
+    // --replay-window never truncates or rewrites the underlying files.
+    let ws = TestTempDir::new("hkp_loop_replay_window_e2e");
+    let data_path = ws.file_path("data.tsv");
+    let deep_data_path = ws.file_path("deep.tsv");
+    let best_path = ws.file_path("best.bin");
+    let cand_path = ws.file_path("cand.bin");
+    let cand_ckpt_path = ws.file_path("cand_ckpt.bin");
+    let state_path = ws.file_path("state.txt");
+    let summary_path = ws.file_path("summary.csv");
+
+    let startpos = "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1";
+    let prior_main: Vec<DatasetEntry> = (1..=30)
+        .map(|s| DatasetEntry {
+            sfen: startpos.to_string(),
+            score: s,
+            result: 1.0,
+            move_usi: "7g7f".to_string(),
+        })
+        .collect();
+    let prior_deep: Vec<DatasetEntry> = (101..=130)
+        .map(|s| DatasetEntry {
+            sfen: startpos.to_string(),
+            score: s,
+            result: 0.0,
+            move_usi: "2g2f".to_string(),
+        })
+        .collect();
+    DatasetHandler::append_to_file(&data_path, &prior_main).unwrap();
+    DatasetHandler::append_to_file(&deep_data_path, &prior_deep).unwrap();
+    let prior_main_bytes = fs::read(&data_path).unwrap();
+    let prior_deep_bytes = fs::read(&deep_data_path).unwrap();
+
+    let output = Command::new(bin)
+        .args([
+            "loop",
+            "-i",
+            "1",
+            "-g",
+            "2",
+            "-p",
+            "1",
+            "-t",
+            "2",
+            "-d",
+            "1",
+            "-e",
+            "1",
+            "-b",
+            "16",
+            "--relabel-count",
+            "4",
+            "--relabel-depth",
+            "1",
+            "--relabel-max-nodes",
+            "5000",
+            "--max-dataset-samples",
+            "16",
+            "--replay-window",
+            "12",
+            "--arena-depth",
+            "1",
+            "--max-eval-pairs",
+            "1",
+            "--arena-tt-mb",
+            "8",
+            "--data",
+            &data_path,
+            "--deep-data",
+            &deep_data_path,
+            "--best",
+            &best_path,
+            "--candidate",
+            &cand_path,
+            "--candidate-ckpt",
+            &cand_ckpt_path,
+            "--state",
+            &state_path,
+            "--summary",
+            &summary_path,
+        ])
+        .output()
+        .expect("failed to execute tabula-shogi loop --replay-window");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "loop --replay-window must succeed, stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("ReplayWindow: 12"),
+        "loop banner must report ReplayWindow: 12, got:\n{stdout}"
+    );
+
+    // Underlying TSV files must remain append-only (prior prefix untouched, never truncated).
+    let after_main_bytes = fs::read(&data_path).unwrap();
+    let after_deep_bytes = fs::read(&deep_data_path).unwrap();
+    assert!(
+        after_main_bytes.starts_with(&prior_main_bytes),
+        "data.tsv must retain all prior entries untouched (append-only)"
+    );
+    assert!(
+        after_main_bytes.len() > prior_main_bytes.len(),
+        "data.tsv must have new self-play entries appended"
+    );
+    assert!(
+        after_deep_bytes.starts_with(&prior_deep_bytes),
+        "deep.tsv must retain all prior entries untouched (append-only)"
+    );
+    assert!(
+        after_deep_bytes.len() > prior_deep_bytes.len(),
+        "deep.tsv must have new relabeled entries appended"
+    );
+
+    let csv = fs::read_to_string(&summary_path).expect("summary.csv must exist");
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].split(',').count(), 14);
+    assert_eq!(lines[1].split(',').count(), 14);
+}
+
+#[test]
+fn test_loop_cli_bootstrap_only_e2e_seeds_pools_without_touching_state_or_models() {
+    use std::process::Command;
+    use tabula_shogi::selfplay::dataset::DatasetHandler;
+
+    let bin = env!("CARGO_BIN_EXE_tabula-shogi");
+
+    // 1. Inline value on --bootstrap-only fails closed.
+    let bad_boot = Command::new(bin)
+        .args(["loop", "--bootstrap-only=true"])
+        .output()
+        .expect("failed to run --bootstrap-only=true");
+    assert!(!bad_boot.status.success());
+
+    // 2. --selfplay-nodes without --relabel-depth fails closed before starting self-play
+    //    (must not create data.tsv).
+    let guard_ws = TestTempDir::new("hkp_loop_nodes_guard_e2e");
+    let guard_data = guard_ws.file_path("data.tsv");
+    let guard_out = Command::new(bin)
+        .args([
+            "loop",
+            "--bootstrap-only",
+            "-g",
+            "2",
+            "-d",
+            "1",
+            "--selfplay-nodes",
+            "200",
+            "--data",
+            &guard_data,
+            "--deep-data",
+            &guard_ws.file_path("deep.tsv"),
+            "--best",
+            &guard_ws.file_path("best.bin"),
+            "--candidate",
+            &guard_ws.file_path("cand.bin"),
+            "--candidate-ckpt",
+            &guard_ws.file_path("cand_ckpt.bin"),
+            "--state",
+            &guard_ws.file_path("state.txt"),
+            "--summary",
+            &guard_ws.file_path("summary.csv"),
+        ])
+        .output()
+        .expect("failed to run guard test");
+    assert!(
+        !guard_out.status.success(),
+        "--selfplay-nodes without --relabel-depth must fail closed"
+    );
+    let guard_stderr = String::from_utf8_lossy(&guard_out.stderr);
+    assert!(
+        guard_stderr.contains("--relabel-depth"),
+        "diagnostic must mention --relabel-depth, got stderr:\n{guard_stderr}"
+    );
+    assert!(
+        !std::path::Path::new(&guard_data).exists(),
+        "data.tsv must not be created when CLI validation fails closed"
+    );
+
+    // 3. Fresh workspace --bootstrap-only run: populates data.tsv & deep.tsv, creates none of
+    //    loop_state.txt, loop_summary.csv, best.bin, candidate.bin, candidate_ckpt.bin.
+    let fresh_ws = TestTempDir::new("hkp_loop_bootstrap_fresh_e2e");
+    let f_data = fresh_ws.file_path("data.tsv");
+    let f_deep = fresh_ws.file_path("deep.tsv");
+    let f_best = fresh_ws.file_path("best.bin");
+    let f_cand = fresh_ws.file_path("cand.bin");
+    let f_ckpt = fresh_ws.file_path("cand_ckpt.bin");
+    let f_state = fresh_ws.file_path("state.txt");
+    let f_summary = fresh_ws.file_path("summary.csv");
+
+    let fresh_out = Command::new(bin)
+        .args([
+            "loop",
+            "--bootstrap-only",
+            "-g",
+            "2",
+            "-t",
+            "2",
+            "-d",
+            "1",
+            "--selfplay-nodes",
+            "200",
+            "--relabel-count",
+            "4",
+            "--relabel-depth",
+            "2",
+            "--relabel-max-nodes",
+            "5000",
+            "--data",
+            &f_data,
+            "--deep-data",
+            &f_deep,
+            "--best",
+            &f_best,
+            "--candidate",
+            &f_cand,
+            "--candidate-ckpt",
+            &f_ckpt,
+            "--state",
+            &f_state,
+            "--summary",
+            &f_summary,
+        ])
+        .output()
+        .expect("failed to execute fresh --bootstrap-only");
+    let fresh_stdout = String::from_utf8_lossy(&fresh_out.stdout);
+    let fresh_stderr = String::from_utf8_lossy(&fresh_out.stderr);
+    assert!(
+        fresh_out.status.success(),
+        "fresh --bootstrap-only must succeed, stdout:\n{fresh_stdout}\nstderr:\n{fresh_stderr}"
+    );
+    assert!(
+        fresh_stdout.contains("Mode: BootstrapOnly")
+            && fresh_stdout.contains("Bootstrap-Only Session Completed!"),
+        "stdout must clearly report BootstrapOnly mode and completion, got:\n{fresh_stdout}"
+    );
+    assert!(
+        !DatasetHandler::load_from_file(&f_data).unwrap().is_empty(),
+        "data.tsv must contain Champion self-play entries"
+    );
+    assert!(
+        !DatasetHandler::load_from_file(&f_deep).unwrap().is_empty(),
+        "deep.tsv must contain Champion Deep Relabeled entries"
+    );
+    for untouched in [&f_best, &f_cand, &f_ckpt, &f_state, &f_summary] {
+        assert!(
+            !std::path::Path::new(untouched).exists(),
+            "--bootstrap-only must not create '{untouched}'"
+        );
+    }
+
+    // 4. Pre-seeded workspace with existing Champion, state, summary, candidate, ckpt:
+    //    all five files must remain byte-for-byte untouched while pools grow.
+    let seeded_ws = TestTempDir::new("hkp_loop_bootstrap_seeded_e2e");
+    let s_data = seeded_ws.file_path("data.tsv");
+    let s_deep = seeded_ws.file_path("deep.tsv");
+    let s_best = seeded_ws.file_path("best.bin");
+    let s_cand = seeded_ws.file_path("cand.bin");
+    let s_ckpt = seeded_ws.file_path("cand_ckpt.bin");
+    let s_state = seeded_ws.file_path("state.txt");
+    let s_summary = seeded_ws.file_path("summary.csv");
+
+    HalfKPEvaluator::new().save_to_file(&s_best).unwrap();
+    fs::write(&s_state, b"62").unwrap();
+    fs::write(&s_summary, b"sentinel-summary-line\n").unwrap();
+    fs::write(&s_cand, b"sentinel-cand-bytes").unwrap();
+    fs::write(&s_ckpt, b"sentinel-ckpt-bytes").unwrap();
+    let best_before = fs::read(&s_best).unwrap();
+
+    let seeded_out = Command::new(bin)
+        .args([
+            "loop",
+            "--bootstrap-only",
+            "-g",
+            "2",
+            "-t",
+            "2",
+            "-d",
+            "1",
+            "--selfplay-nodes",
+            "200",
+            "--relabel-count",
+            "4",
+            "--relabel-depth",
+            "2",
+            "--relabel-max-nodes",
+            "5000",
+            "--data",
+            &s_data,
+            "--deep-data",
+            &s_deep,
+            "--best",
+            &s_best,
+            "--candidate",
+            &s_cand,
+            "--candidate-ckpt",
+            &s_ckpt,
+            "--state",
+            &s_state,
+            "--summary",
+            &s_summary,
+        ])
+        .output()
+        .expect("failed to execute seeded --bootstrap-only");
+    let seeded_stdout = String::from_utf8_lossy(&seeded_out.stdout);
+    let seeded_stderr = String::from_utf8_lossy(&seeded_out.stderr);
+    assert!(
+        seeded_out.status.success(),
+        "seeded --bootstrap-only must succeed, stdout:\n{seeded_stdout}\nstderr:\n{seeded_stderr}"
+    );
+    assert!(!DatasetHandler::load_from_file(&s_data).unwrap().is_empty());
+    assert!(!DatasetHandler::load_from_file(&s_deep).unwrap().is_empty());
+    assert_eq!(fs::read(&s_best).unwrap(), best_before);
+    assert_eq!(fs::read(&s_state).unwrap(), b"62");
+    assert_eq!(fs::read(&s_summary).unwrap(), b"sentinel-summary-line\n");
+    assert_eq!(fs::read(&s_cand).unwrap(), b"sentinel-cand-bytes");
+    assert_eq!(fs::read(&s_ckpt).unwrap(), b"sentinel-ckpt-bytes");
+}
+
+#[test]
+fn test_loop_cli_overtime_min_win_rate_validation_wiring_and_e2e() {
+    use std::process::Command;
+    use tabula_shogi::arena::{
+        DEFAULT_OVERTIME_MIN_WIN_RATE, LoopCliAction, MatchConfig, MatchResult, MatchRunner, Sprt,
+        SprtConfig, SprtStatus, elo_diff_from_win_rate, loop_help_text, parse_loop_cli_args,
+        win_rate,
+    };
+    use tabula_shogi::eval::EvalMode;
+
+    let help = loop_help_text();
+    assert!(
+        help.contains("--overtime-min-win-rate") && help.contains("0.52"),
+        "loop help must document --overtime-min-win-rate with default 0.52"
+    );
+
+    let to_args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+    // 1. Default and valid CLI parsing (space-separated & inline)
+    let LoopCliAction::Run(default_cfg) =
+        parse_loop_cli_args(&[]).expect("default loop args must parse")
+    else {
+        panic!("expected Run action");
+    };
+    assert!(
+        (default_cfg.arena.overtime_min_win_rate - DEFAULT_OVERTIME_MIN_WIN_RATE).abs() < 1e-12
+    );
+    assert!((default_cfg.arena.overtime_policy().min_win_rate - 0.52).abs() < 1e-12);
+
+    let LoopCliAction::Run(space_cfg) =
+        parse_loop_cli_args(&to_args(&["--overtime-min-win-rate", "0.50"]))
+            .expect("space-separated --overtime-min-win-rate must parse")
+    else {
+        panic!("expected Run action");
+    };
+    assert!((space_cfg.arena.overtime_min_win_rate - 0.50).abs() < 1e-12);
+    assert!((space_cfg.arena.overtime_policy().min_win_rate - 0.50).abs() < 1e-12);
+
+    let LoopCliAction::Run(inline_cfg) =
+        parse_loop_cli_args(&to_args(&["--overtime-min-win-rate=0.505"]))
+            .expect("inline --overtime-min-win-rate=F must parse")
+    else {
+        panic!("expected Run action");
+    };
+    assert!((inline_cfg.arena.overtime_min_win_rate - 0.505).abs() < 1e-12);
+
+    // 2. Candidate finishing with SPRT=Continue and win rate in (0.50, 0.52) triggers overtime
+    //    under --overtime-min-win-rate 0.50 and does NOT trigger under default 0.52.
+    let LoopCliAction::Run(default_50p) =
+        parse_loop_cli_args(&to_args(&["--eval-pairs", "50"])).unwrap()
+    else {
+        panic!("expected Run action");
+    };
+    let LoopCliAction::Run(relaxed_50p) = parse_loop_cli_args(&to_args(&[
+        "--eval-pairs",
+        "50",
+        "--overtime-min-win-rate",
+        "0.50",
+    ]))
+    .unwrap() else {
+        panic!("expected Run action");
+    };
+
+    let mut sprt = Sprt::new(SprtConfig {
+        elo0: 0.0,
+        elo1: 25.0,
+        alpha: 0.05,
+        beta: 0.05,
+        min_games: 60,
+    });
+    sprt.record_batch(51, 49, 0);
+    assert_eq!(sprt.status, SprtStatus::Continue);
+    let wr = win_rate(51, 49, 0);
+    assert!(wr > 0.50 && wr < 0.52);
+    let borderline_result = MatchResult {
+        wins_a: 51,
+        wins_b: 49,
+        draws: 0,
+        total_games: 100,
+        win_rate_a: wr,
+        elo_diff_a: elo_diff_from_win_rate(wr),
+        sprt: Some(sprt),
+    };
+    assert_eq!(
+        default_50p
+            .arena
+            .overtime_policy()
+            .next_target_pairs(&borderline_result, 50),
+        None,
+        "default 0.52 floor must not trigger overtime at 51% win rate"
+    );
+    assert_eq!(
+        relaxed_50p
+            .arena
+            .overtime_policy()
+            .next_target_pairs(&borderline_result, 50),
+        Some(100),
+        "--overtime-min-win-rate 0.50 must trigger overtime at 51% win rate"
+    );
+
+    // 3. Live MatchRunner::run_match_with_overtime wired from parsed CLI policy:
+    //    symmetric HCE vs HCE yields exact 50.0% win rate -> extends at 0.50, stops at default 0.52.
+    let LoopCliAction::Run(live_default) =
+        parse_loop_cli_args(&to_args(&["--eval-pairs", "1", "--max-eval-pairs", "2"])).unwrap()
+    else {
+        panic!("expected Run action");
+    };
+    let LoopCliAction::Run(live_relaxed) = parse_loop_cli_args(&to_args(&[
+        "--eval-pairs",
+        "1",
+        "--max-eval-pairs",
+        "2",
+        "--overtime-min-win-rate",
+        "0.50",
+    ]))
+    .unwrap() else {
+        panic!("expected Run action");
+    };
+    let sym_match = MatchConfig {
+        name_a: "Candidate".to_string(),
+        name_b: "Champion".to_string(),
+        eval_a: EvalMode::Hce,
+        eval_b: EvalMode::Hce,
+        pairs: 1,
+        depth: 1,
+        threads: 1,
+        generation: 1,
+        random_opening: 2,
+        max_plies: 12,
+        tt_size_mb: 2,
+        sprt_config: Some(SprtConfig {
+            elo0: 0.0,
+            elo1: 25.0,
+            alpha: 0.05,
+            beta: 0.05,
+            min_games: 100,
+        }),
+    };
+    let res_default = MatchRunner::run_match_with_overtime(
+        &sym_match,
+        Some(live_default.arena.overtime_policy()),
+    );
+    assert_eq!(res_default.total_games, 2);
+    let res_relaxed = MatchRunner::run_match_with_overtime(
+        &sym_match,
+        Some(live_relaxed.arena.overtime_policy()),
+    );
+    assert_eq!(res_relaxed.total_games, 4);
+
+    // 4. Fail-closed CLI binary rejection on invalid, out-of-range, non-finite, and empty values
+    let bin = env!("CARGO_BIN_EXE_tabula-shogi");
+    for (label, extra_args) in [
+        ("zero", &["--overtime-min-win-rate", "0.0"][..]),
+        ("negative zero", &["--overtime-min-win-rate", "-0.0"][..]),
+        ("negative", &["--overtime-min-win-rate", "-0.1"][..]),
+        ("one", &["--overtime-min-win-rate", "1.0"][..]),
+        ("greater than one", &["--overtime-min-win-rate", "1.2"][..]),
+        ("NaN", &["--overtime-min-win-rate", "NaN"][..]),
+        ("inf", &["--overtime-min-win-rate", "inf"][..]),
+        ("-inf", &["--overtime-min-win-rate", "-inf"][..]),
+        ("non-numeric", &["--overtime-min-win-rate", "abc"][..]),
+        ("empty space", &["--overtime-min-win-rate", ""][..]),
+        ("empty inline", &["--overtime-min-win-rate="][..]),
+        ("missing value", &["--overtime-min-win-rate"][..]),
+    ] {
+        let output = Command::new(bin)
+            .arg("loop")
+            .args(extra_args)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to spawn binary for case '{label}': {e}"));
+        assert!(
+            !output.status.success(),
+            "case '{label}' ({extra_args:?}) must fail closed with non-zero exit"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("Warning:"),
+            "case '{label}' must fail closed without warning fallback, got stderr: {stderr}"
+        );
+    }
+
+    // 5. End-to-end loop subprocess with --overtime-min-win-rate 0.50 keeps 14-column CSV
+    let ws = TestTempDir::new("hkp_loop_overtime_floor_e2e");
+    let data_path = ws.file_path("data.tsv");
+    let deep_data_path = ws.file_path("deep.tsv");
+    let best_path = ws.file_path("best.bin");
+    let cand_path = ws.file_path("cand.bin");
+    let cand_ckpt_path = ws.file_path("cand_ckpt.bin");
+    let state_path = ws.file_path("state.txt");
+    let summary_path = ws.file_path("summary.csv");
+
+    let output = Command::new(bin)
+        .args([
+            "loop",
+            "-i",
+            "1",
+            "-g",
+            "2",
+            "-p",
+            "1",
+            "-t",
+            "2",
+            "-d",
+            "1",
+            "-e",
+            "1",
+            "-b",
+            "16",
+            "--relabel-count",
+            "4",
+            "--relabel-depth",
+            "2",
+            "--relabel-max-nodes",
+            "10000",
+            "--max-dataset-samples",
+            "64",
+            "--arena-depth",
+            "1",
+            "--max-eval-pairs",
+            "2",
+            "--overtime-min-win-rate",
+            "0.50",
+            "--arena-tt-mb",
+            "8",
+            "--data",
+            &data_path,
+            "--deep-data",
+            &deep_data_path,
+            "--best",
+            &best_path,
+            "--candidate",
+            &cand_path,
+            "--candidate-ckpt",
+            &cand_ckpt_path,
+            "--state",
+            &state_path,
+            "--summary",
+            &summary_path,
+        ])
+        .output()
+        .expect("failed to execute tabula-shogi loop --overtime-min-win-rate");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "loop --overtime-min-win-rate 0.50 must succeed, stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("OvertimeMinWR: 0.50"),
+        "loop banner must report configured OvertimeMinWR: 0.50, got:\n{stdout}"
+    );
+    let progress_lines: Vec<&str> = stdout
+        .split_inclusive('\n')
+        .filter(|l| l.contains("[Progress] Pair "))
+        .collect();
+    assert!(
+        !progress_lines.is_empty(),
+        "non-TTY loop arena must emit final-pair [Progress] line, got:\n{stdout}"
+    );
+    for line in &progress_lines {
+        assert!(
+            !line.contains('\r') && line.starts_with("[Progress] Pair ") && line.ends_with('\n'),
+            "non-TTY loop arena progress line must be newline-terminated without CR: {line:?}"
+        );
+    }
 
     let csv = fs::read_to_string(&summary_path).expect("summary.csv must exist");
     let lines: Vec<&str> = csv.lines().collect();

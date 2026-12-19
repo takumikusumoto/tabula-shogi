@@ -642,3 +642,282 @@ fn test_selfplay_cli_binary_fails_closed_and_runs_fixed_nodes_end_to_end() {
         );
     }
 }
+
+#[test]
+fn test_selfplay_declaration_win_outcome_csa_kachi_and_ply_exclusion() {
+    use tabula_shogi::search::SearchEngine;
+    use tabula_shogi::selfplay::SelfPlayStats;
+
+    let black_decl_sfen = "K4+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B3P 1";
+    let white_decl_sfen = "K8/9/9/9/9/9/3pp4/2ssgg3/+s+n+l+p4k w 2r1b2p 1";
+    // Black has only K at 9a; any legal king move leaves White declaration-eligible on ply 2.
+    let one_ply_to_white_decl_sfen = "K8/9/9/9/9/9/3pp4/2ssgg3/+s+n+l+p4k b 2r1b2p 1";
+    // Black K at 9d enters enemy zone on ply 1 (9d9c / 9d8c), White K at 1i cannot interfere,
+    // and Black declares win on ply 3.
+    let two_plies_to_black_decl_sfen = "4+P+L+N+S1/3GGSS2/4PP3/K8/9/9/9/9/8k b 2R1B3P 1";
+
+    let mut engine = SearchEngine::new(4).with_use_book(false);
+    let mut rng = SimpleRng::new(0x5eed_cafe);
+
+    // 1. Immediate Black declaration win during both temperature-sampling and search phases
+    //    (fixed-depth and fixed-nodes).
+    for (label, temp_plies, nodes) in [
+        ("temperature phase", 4usize, None),
+        ("fixed-depth search phase", 0usize, None),
+        ("fixed-nodes search phase", 0usize, Some(500u64)),
+    ] {
+        let cfg = SelfPlayConfig {
+            depth: 2,
+            nodes,
+            temperature_plies: temp_plies,
+            max_plies: 10,
+            use_book: false,
+            ..Default::default()
+        };
+        let pos = Position::from_sfen(black_decl_sfen).unwrap();
+        assert!(pos.can_declare_win(), "{label}");
+        let rec = GameRunner::play_game_from_position(1, pos, &cfg, &mut engine, &mut rng);
+        assert_eq!(
+            rec.result,
+            GameResult::BlackWin(GameEndReason::DeclarationWin),
+            "{label}"
+        );
+        assert_eq!(rec.result.score_black(), 1.0, "{label}");
+        assert_eq!(rec.result.to_csa_end_comment(), "%KACHI", "{label}");
+        assert!(
+            rec.plies.is_empty(),
+            "{label}: declaration turn must not be appended to recorded plies"
+        );
+        assert_eq!(rec.total_plies, 0, "{label}");
+    }
+
+    // 2. Immediate White declaration win -> 0.0 for Black, %KACHI, no ply pushed.
+    let search_cfg = SelfPlayConfig {
+        depth: 2,
+        temperature_plies: 0,
+        max_plies: 10,
+        use_book: false,
+        ..Default::default()
+    };
+    let rec_w = GameRunner::play_game_from_position(
+        2,
+        Position::from_sfen(white_decl_sfen).unwrap(),
+        &search_cfg,
+        &mut engine,
+        &mut rng,
+    );
+    assert_eq!(
+        rec_w.result,
+        GameResult::WhiteWin(GameEndReason::DeclarationWin)
+    );
+    assert_eq!(rec_w.result.score_black(), 0.0);
+    assert_eq!(rec_w.result.to_csa_end_comment(), "%KACHI");
+    assert!(rec_w.plies.is_empty());
+    assert_eq!(rec_w.total_plies, 0);
+
+    // 3. 1 ply played (Black), then White declares on ply 2:
+    //    declaration turn excluded, ply 1 gets White-win label (0.0 for Black).
+    let rec_1ply_w = GameRunner::play_game_from_position(
+        3,
+        Position::from_sfen(one_ply_to_white_decl_sfen).unwrap(),
+        &search_cfg,
+        &mut engine,
+        &mut rng,
+    );
+    assert_eq!(
+        rec_1ply_w.result,
+        GameResult::WhiteWin(GameEndReason::DeclarationWin)
+    );
+    assert_eq!(rec_1ply_w.total_plies, 1);
+    assert_eq!(rec_1ply_w.plies.len(), 1);
+    assert_eq!(rec_1ply_w.plies[0].ply, 1);
+    assert_eq!(rec_1ply_w.plies[0].side_to_move, Color::Black);
+    let entries_w = DatasetHandler::extract_entries_checked(&rec_1ply_w, 1).unwrap();
+    assert_eq!(entries_w.len(), 1);
+    assert_eq!(entries_w[0].result, 0.0);
+
+    // 4. 2 plies played (Black enters zone on ply 1, White replies ply 2), then Black declares on ply 3:
+    //    declaration turn excluded, preceding plies carry 1.0 (Black) and 0.0 (White).
+    let rec_2ply_b = GameRunner::play_game_from_position(
+        4,
+        Position::from_sfen(two_plies_to_black_decl_sfen).unwrap(),
+        &search_cfg,
+        &mut engine,
+        &mut rng,
+    );
+    assert_eq!(
+        rec_2ply_b.result,
+        GameResult::BlackWin(GameEndReason::DeclarationWin)
+    );
+    assert_eq!(rec_2ply_b.total_plies, 2);
+    assert_eq!(rec_2ply_b.plies.len(), 2);
+    assert_eq!(rec_2ply_b.plies[0].side_to_move, Color::Black);
+    assert_eq!(rec_2ply_b.plies[1].side_to_move, Color::White);
+    let entries_b = DatasetHandler::extract_entries_checked(&rec_2ply_b, 1).unwrap();
+    assert_eq!(entries_b.len(), 2);
+    assert_eq!(entries_b[0].result, 1.0);
+    assert_eq!(entries_b[1].result, 0.0);
+
+    // 5. SelfPlayStats counts DeclarationWin as decisive wins (not draws).
+    let mut stats = SelfPlayStats::default();
+    stats.update(&rec_2ply_b);
+    stats.update(&rec_1ply_w);
+    assert_eq!(stats.completed_games, 2);
+    assert_eq!(stats.black_wins, 1);
+    assert_eq!(stats.white_wins, 1);
+    assert_eq!(stats.draws_sennichite, 0);
+    assert_eq!(stats.draws_max_plies, 0);
+
+    // 6. CsaSerializer emits `%KACHI` for both Black and White declaration wins.
+    let mv1 = Move::normal(Square::new(6, 6), Square::new(6, 5), false);
+    for decl_result in [
+        GameResult::BlackWin(GameEndReason::DeclarationWin),
+        GameResult::WhiteWin(GameEndReason::DeclarationWin),
+    ] {
+        let csa_rec = GameRecord {
+            game_id: 10,
+            plies: vec![PlyRecord {
+                ply: 1,
+                sfen: Position::startpos().to_sfen(),
+                side_to_move: Color::Black,
+                mv: mv1,
+                score: 100,
+            }],
+            result: decl_result,
+            total_plies: 1,
+        };
+        let csa_text = CsaSerializer::serialize_game(&csa_rec);
+        assert!(csa_text.contains("V2.2"));
+        assert!(csa_text.contains("+7776FU"));
+        assert!(
+            csa_text.ends_with("\n%KACHI\n"),
+            "CSA output must end with %KACHI for {decl_result:?}, got:\n{csa_text}"
+        );
+    }
+}
+
+#[test]
+fn test_selfplay_termination_priority_order_on_max_plies_boundary() {
+    use tabula_shogi::movegen::MoveGenerator;
+    use tabula_shogi::search::SearchEngine;
+
+    let mut engine = SearchEngine::new(4).with_use_book(false);
+    let mut rng = SimpleRng::new(0x1357_2468);
+
+    // 1. Checkmate on the final allowed ply beats max-plies draw:
+    //    Black has 1-ply mate (G*5b) on ply 1 with max_plies = 1.
+    //    After G*5b, pos.ply == 2 (> max_plies) AND White has 0 legal moves -> Checkmate wins.
+    let mate_in_one_sfen = "4k4/9/4P4/9/9/9/9/9/4K4 b G 1";
+    let mate_cfg = SelfPlayConfig {
+        depth: 2,
+        temperature_plies: 0,
+        max_plies: 1,
+        use_book: false,
+        ..Default::default()
+    };
+    let mate_rec = GameRunner::play_game_from_position(
+        1,
+        Position::from_sfen(mate_in_one_sfen).unwrap(),
+        &mate_cfg,
+        &mut engine,
+        &mut rng,
+    );
+    assert_eq!(
+        mate_rec.result,
+        GameResult::BlackWin(GameEndReason::Checkmate),
+        "Checkmate delivered on the final allowed ply must beat max-plies draw"
+    );
+    assert_eq!(mate_rec.total_plies, 1);
+
+    // 2. Max-plies draw beats entering-king declaration win:
+    //    2a. Black plays ply 1 (final allowed ply), leaving White declaration-eligible on ply 2 (> max_plies=1).
+    let one_ply_to_white_decl_sfen = "K8/9/9/9/9/9/3pp4/2ssgg3/+s+n+l+p4k b 2r1b2p 1";
+    let max_beats_decl_rec = GameRunner::play_game_from_position(
+        2,
+        Position::from_sfen(one_ply_to_white_decl_sfen).unwrap(),
+        &mate_cfg,
+        &mut engine,
+        &mut rng,
+    );
+    assert_eq!(
+        max_beats_decl_rec.result,
+        GameResult::Draw(DrawReason::MaxPliesExceeded),
+        "Declaration after max_plies must be disallowed in favor of max-plies draw"
+    );
+    assert_eq!(max_beats_decl_rec.total_plies, 1);
+
+    //    2b. Starting directly at a declaration-eligible position when pos.ply > max_plies (max_plies = 0).
+    let black_decl_sfen = "K4+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B3P 1";
+    let zero_ply_cfg = SelfPlayConfig {
+        depth: 2,
+        temperature_plies: 0,
+        max_plies: 0,
+        use_book: false,
+        ..Default::default()
+    };
+    let zero_ply_rec = GameRunner::play_game_from_position(
+        3,
+        Position::from_sfen(black_decl_sfen).unwrap(),
+        &zero_ply_cfg,
+        &mut engine,
+        &mut rng,
+    );
+    assert_eq!(
+        zero_ply_rec.result,
+        GameResult::Draw(DrawReason::MaxPliesExceeded),
+        "Max-plies draw must take precedence over declaration win at ply > max_plies"
+    );
+    assert_eq!(zero_ply_rec.total_plies, 0);
+
+    // 3. 4-fold repetition beats max-plies draw and declaration win:
+    //    Repeat a declaration-eligible position 4 times via legal king moves so repetition_count() == 4,
+    //    can_declare_win() == true, and pos.ply > max_plies.
+    let mut rep_pos = Position::from_sfen(black_decl_sfen).unwrap();
+    let cycle = ["9a8a", "1i2i", "8a9a", "2i1i"];
+    for _ in 0..3 {
+        for usi in cycle {
+            let mv = Move::from_usi(usi).unwrap();
+            assert!(
+                MoveGenerator::generate_legal_moves(&mut rep_pos).contains(&mv),
+                "cycle move {usi} must be legal"
+            );
+            rep_pos.do_move(mv);
+        }
+    }
+    assert_eq!(rep_pos.repetition_count(), 4);
+    assert!(rep_pos.can_declare_win());
+    let rep_cfg = SelfPlayConfig {
+        depth: 2,
+        temperature_plies: 0,
+        max_plies: 5, // rep_pos.ply == 13 > 5
+        use_book: false,
+        ..Default::default()
+    };
+    let rep_rec = GameRunner::play_game_from_position(4, rep_pos, &rep_cfg, &mut engine, &mut rng);
+    assert_eq!(
+        rep_rec.result,
+        GameResult::Draw(DrawReason::Sennichite),
+        "4-fold repetition must beat max-plies draw and declaration win"
+    );
+    assert_eq!(rep_rec.total_plies, 0);
+
+    // 4. Checkmate (no legal moves) beats entering-king declaration win.
+    let mut no_moves_pos = Position::from_sfen("KRRBBPPPP/NNNNLLLLP/9/9/9/9/9/9/8k b - 1").unwrap();
+    assert!(no_moves_pos.can_declare_win());
+    assert!(MoveGenerator::generate_legal_moves(&mut no_moves_pos).is_empty());
+    let no_moves_cfg = SelfPlayConfig {
+        depth: 2,
+        temperature_plies: 0,
+        max_plies: 10,
+        use_book: false,
+        ..Default::default()
+    };
+    let no_moves_rec =
+        GameRunner::play_game_from_position(5, no_moves_pos, &no_moves_cfg, &mut engine, &mut rng);
+    assert_eq!(
+        no_moves_rec.result,
+        GameResult::WhiteWin(GameEndReason::Checkmate),
+        "No-legal-moves checkmate check must precede declaration win"
+    );
+    assert_eq!(no_moves_rec.total_plies, 0);
+}

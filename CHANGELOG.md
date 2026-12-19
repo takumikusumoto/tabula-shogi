@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
+> **Note**: 本リリースでは、完全 Tabula Rasa（自己対局・自己探索のみ、外部モデル／棋譜／定跡ゼロ）で初代 `v0.4.0` Champion（`g62`・`2285d0da`）起点の 100% HalfKP 自律自己進化（10 回連続 HalfKP→HalfKP SPRT 昇格）を経て多層 5 ゲート認定を完了した **新世代 HalfKP 評価モデル（`TABU_HK2`・Gen 147・`tabula-shogi-halfkp-hk2-g147-c4d8e3aa`）** を OS 非依存の別アセットとして配布します。同一エンジン上での対 `g62`（`2285d0da`）多層 5 ゲート認定では全 5 ゲート通過・異常終局 0 件（**STC `+112.5 Elo` / 固定 `depth 4` `+203.3 Elo` / 固定 `depth 6` `+194.9 Elo` / LTC `+151.0 Elo` / 秒読み 3 秒 `+187.3 Elo`**）、および HCE 絶対アンカー参考値（**STC `+416.6 Elo` / 固定 `depth 4` `+190.8 Elo`**）を達成しました。
+>
+> **導入手順（3 ステップ）**:
+> 1. 本リリースの OS 別エンジンアーカイブをダウンロードして展開します（`tabula-shogi.exe` または `tabula-shogi`）。
+> 2. 本リリースのモデル ZIP（`tabula-shogi-halfkp-hk2-g147-c4d8e3aa.zip`）をエンジン本体と同じフォルダへ展開します（アーカイブ内部は `models/` 配下に統一されており、エンジン側の `LICENSE` / `README.md` と衝突しません）。
+> 3. ShogiHome 等の USI GUI へ登録し、起動時 USI 応答に `info string Loaded HalfKP: ... (c4d8e3aa)` が表示されることを確認します（モデル未配置時は従来通り `HCE` で起動します）。
+
+### Added
+
+- **新世代 HalfKP 評価モデル（`tabula-shogi-halfkp-hk2-g147-c4d8e3aa`・`TABU_HK2`）の分離配布**:
+  - 系統通算 25,040 局（`g62` 起点の 100% HalfKP 自己進化 17,600 局およびブートストラップ 600 局を含む）の自己対局・自己探索 `Deep Relabeling`（`depth 7`・`max_nodes = 80,000`）のみから生成し、累計 11 回（HalfKP→HalfKP 10 回）の SPRT 昇格を経て Gen 147 で認定。
+  - **多層 5 ゲート認定（対アンカー `g62-2285d0da`・同一エンジン・`OwnBook=false`・`Threads=1`・SPRT `[0, 15]`・`alpha=beta=0.05`・全 764 局・異常終局 0 件）**:
+    - **STC（`10s+0.1s`・Hash 16 MiB）**: **`+112.5 Elo`**（`150-78-2`, 勝率 `65.65%`, `LLR = +2.95`）
+    - **固定深さ `depth 4`（Hash 32 MiB）**: **`+203.3 Elo`**（`87-27-0`, 勝率 `76.32%`, `LLR = +3.16`）
+    - **固定深さ `depth 6`（Hash 32 MiB）**: **`+194.9 Elo`**（`86-28-0`, 勝率 `75.44%`, `LLR = +2.95`）
+    - **LTC（`60s+0.6s`・Hash 32 MiB）**: **`+151.0 Elo`**（`124-52-0`, 勝率 `70.45%`, `LLR = +2.96`）
+    - **秒読み `3000ms`（Hash 32 MiB）**: **`+187.3 Elo`**（`97-33-0`, 勝率 `74.62%`, `LLR = +3.01`）
+  - **HCE 絶対アンカー参考値（`--no-sprt`・全 120 局・異常終局 0 件）**:
+    - **STC（`10s+0.1s`・Hash 16 MiB）**: **`+416.6 Elo`**（`55-5-0`, 勝率 `91.67%`）
+    - **固定深さ `depth 4`（Hash 32 MiB）**: **`+190.8 Elo`**（`45-15-0`, 勝率 `75.00%`）
+  - **速度・ノード・メモリ**: Cold `bench --depth 8`（Hash 64 MiB）で **`1,294,946 NPS`**・`181,043 nodes`（`g62` 比 Total `0.397x`・4 局面幾何平均 `0.535x`・最大局面 `0.842x`・単一局面 `+20%` 超回帰 0 件）・Peak RSS **`117.44 MiB`**（< 500 MiB）。Warm `bench --warm`（22 手連続・`depth 5`・Hash 16 MiB）で `943,376 NPS`・`299,618 nodes`（`g62` 比 `1.055x`）・Peak RSS **`69.72 MiB`**（< 500 MiB）。
+- **27 点入玉宣言勝ちのエンジン・探索・検証基盤統一対応**:
+  - CSA 27 点法に基づく入玉宣言勝ち判定を盤面ルールへ追加し、USI ルート応答 `bestmove win`、`usi-match` 審判、`negamax` / `qsearch` での宣言勝ち評価（枝刈り保護付き）、および自己対局・深読み再評価・アリーナ対局の終了判定優先順位を統一。
+- **自律学習パイプライン・アリーナ検定の拡張（HalfKP→HalfKP 自己進化向け）**:
+  - `tabula-shogi loop` へ非破壊の読み込み時リプレイウィンドウ（`--replay-window <N>`）、Champion 単独初期プール生成モード（`--bootstrap-only`）、および `--selfplay-nodes` 指定時の `--relabel-depth` 明示必須ガード（Fail-Closed）を追加。
+  - 昇格アリーナへ SPRT 延長勝率下限オプション（`--overtime-min-win-rate <FLOAT>`、既定 `0.52`）および非 TTY 出力時の 5 ペア毎改行・明示フラッシュを追加。
+
 ## [0.4.1] - 2026-12-16
 
 > **Note**: 本リリースは `v0.4.0` の初代学習済み HalfKP 評価モデル（`TABU_HK2`・Gen 62・`tabula-shogi-halfkp-hk2-g62-2285d0da`）をそのまま流用する **エンジン単独の Patch リリース** です（モデルの再学習・再配布なし）。Pure Rust の第 1 層高速化と HalfKP 基準の探索整理により、同一モデル条件の対 `v0.4.0` 多層認定で **`+184〜+199 Elo`**（STC `+184.20 Elo` / LTC `+199.07 Elo` / 秒読み 3 秒 `+198.28 Elo`、異常終局 0 件）および Cold `bench --depth 8` 所要時間 **`2.08 倍`** 高速化を達成しました。

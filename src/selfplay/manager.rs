@@ -33,8 +33,7 @@ impl SelfPlayStats {
             GameResult::BlackWin(_) => self.black_wins += 1,
             GameResult::WhiteWin(_) => self.white_wins += 1,
             GameResult::Draw(DrawReason::Sennichite) => self.draws_sennichite += 1,
-            GameResult::Draw(DrawReason::MaxPliesExceeded)
-            | GameResult::Draw(DrawReason::Jishogi) => self.draws_max_plies += 1,
+            GameResult::Draw(DrawReason::MaxPliesExceeded) => self.draws_max_plies += 1,
         }
     }
 }

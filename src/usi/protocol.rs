@@ -545,8 +545,14 @@ impl UsiHandler {
                 }
             }
 
-            let best_move = main_engine
-                .search_with_events(&mut main_pos, &tc, Arc::clone(&stop_flag), |event| match event {
+            let outcome = main_engine.search_with_events(
+                &mut main_pos,
+                &tc,
+                Arc::clone(&stop_flag),
+                |event| match event {
+                    crate::search::SearchEvent::DeclarationWin => {
+                        println!("info score mate +");
+                    }
                     crate::search::SearchEvent::BookMove(mv) => {
                         println!("info string book move found: {}", mv.to_usi());
                     }
@@ -575,8 +581,8 @@ impl UsiHandler {
                             info.depth, score_str, info.elapsed_ms, info.nodes, info.nps, pv_str
                         );
                     }
-                })
-                .best_move();
+                },
+            );
 
             // メイン探索が終了したらヘルパースレッドに停止フラグを通知
             stop_flag.store(true, Ordering::Relaxed);
@@ -584,10 +590,17 @@ impl UsiHandler {
                 let _ = h.join();
             }
 
-            if let Some(mv) = best_move {
-                println_and_flush(&format!("bestmove {}", mv.to_usi()));
-            } else {
-                println_and_flush("bestmove resign");
+            match outcome {
+                crate::search::SearchOutcome::DeclarationWin => {
+                    println_and_flush("bestmove win");
+                }
+                _ => {
+                    if let Some(mv) = outcome.best_move() {
+                        println_and_flush(&format!("bestmove {}", mv.to_usi()));
+                    } else {
+                        println_and_flush("bestmove resign");
+                    }
+                }
             }
 
             main_engine
