@@ -46,6 +46,254 @@ pub const RESIDUAL_BOUND_CP: i32 = 25_000;
 /// Maximum search ply depth tracked by [`HalfKPAccumulatorStack`].
 pub const HALFKP_ACC_STACK_LEN: usize = 128;
 
+const FINNY_DELTA_CAP: usize = 64;
+
+#[inline(always)]
+fn encode_board_piece(piece: Option<Piece>, perspective: Color) -> u8 {
+    match piece {
+        None => 0,
+        Some(p) => {
+            let color_offset = if p.color == perspective { 0 } else { 14 };
+            (color_offset + p.piece_type.index() + 1) as u8
+        }
+    }
+}
+
+/// 32-byte aligned Finny Table entry caching one `(perspective, king_sq)` accumulator alongside
+/// the compact perspective-normalized board (`0` = empty, `1..=28` = piece code) and clamped
+/// hand counts (`0..=18`, `[self, opp]`) matching that exact accumulator.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(32))]
+struct HalfKPFinnyEntry {
+    accumulation: [i32; HALFKP_HIDDEN_SIZE], // 512 B
+    board: [u8; 81],                         // 81 B
+    hand: [[u8; 7]; 2],                      // 14 B
+    valid: bool,                             // 1 B
+}
+const _: () = assert!(
+    std::mem::align_of::<HalfKPFinnyEntry>() == 32
+        && std::mem::size_of::<HalfKPFinnyEntry>() == 608
+);
+
+impl HalfKPFinnyEntry {
+    const fn empty() -> Self {
+        Self {
+            accumulation: [0i32; HALFKP_HIDDEN_SIZE],
+            board: [0u8; 81],
+            hand: [[0u8; 7]; 2],
+            valid: false,
+        }
+    }
+
+    #[inline]
+    fn sync_state_from_pos(&mut self, pos: &Position, color: Color) {
+        for sq_idx in 0..81 {
+            self.board[sq_idx] = encode_board_piece(pos.board[sq_idx], color);
+        }
+        let self_idx = color.index();
+        let opp_idx = color.opposite().index();
+        for h_idx in 0..7 {
+            self.hand[0][h_idx] = pos.hand[self_idx][h_idx].min(18);
+            self.hand[1][h_idx] = pos.hand[opp_idx][h_idx].min(18);
+        }
+    }
+}
+
+/// Heap-backed, thread-local Finny Table covering `2 perspectives × 81 king squares`.
+#[derive(Clone, Debug)]
+struct HalfKPFinnyTable {
+    entries: Box<[HalfKPFinnyEntry]>,
+    owner_ptr: usize,
+}
+
+impl HalfKPFinnyTable {
+    fn new() -> Self {
+        Self {
+            // Allocate directly on the heap via `vec!` so debug builds never stage 96 KiB on the stack.
+            entries: vec![HalfKPFinnyEntry::empty(); 2 * 81].into_boxed_slice(),
+            owner_ptr: 0,
+        }
+    }
+
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        self.entries.len() * std::mem::size_of::<HalfKPFinnyEntry>()
+    }
+
+    fn clear(&mut self) {
+        for entry in &mut *self.entries {
+            entry.valid = false;
+        }
+        self.owner_ptr = 0;
+    }
+
+    /// Rebinds the cache when a direct `HalfKPAccumulatorStack` caller supplies a different
+    /// `&HalfKPEvaluator` (`SearchEngine::eval_mode` is private, so all engine switches go through
+    /// the ABA-free `SearchEngine::set_eval_mode`).
+    #[inline]
+    fn bind_evaluator(&mut self, halfkp: &HalfKPEvaluator) {
+        let ptr = halfkp as *const HalfKPEvaluator as usize;
+        if self.owner_ptr != ptr {
+            self.clear();
+            self.owner_ptr = ptr;
+        }
+    }
+
+    /// Computes `color`'s accumulator for `pos` into `dst` by sparsely diffing against the cached
+    /// `(color, king_sq)` Finny entry, populating uninitialized entries or falling back to a full
+    /// recomputation when the delta count exceeds the active feature count (or buffer capacity).
+    #[inline(never)]
+    fn refresh_into(
+        &mut self,
+        halfkp: &HalfKPEvaluator,
+        pos: &Position,
+        color: Color,
+        dst: &mut [i32; HALFKP_HIDDEN_SIZE],
+    ) {
+        self.bind_evaluator(halfkp);
+        let king_sq = HalfKPEvaluator::get_king_sq(pos, color).index();
+        let k_offset = king_sq * HALFKP_PIECE_SIZE;
+        let entry = &mut self.entries[color.index() * 81 + king_sq];
+
+        if !entry.valid {
+            halfkp.compute_accumulator_full_into(pos, color, &mut entry.accumulation);
+            entry.sync_state_from_pos(pos, color);
+            entry.valid = true;
+            *dst = entry.accumulation;
+            return;
+        }
+
+        let mut add_rows: [&[i16; HALFKP_HIDDEN_SIZE]; FINNY_DELTA_CAP] =
+            [&halfkp.feature_biases; FINNY_DELTA_CAP];
+        let mut sub_rows: [&[i16; HALFKP_HIDDEN_SIZE]; FINNY_DELTA_CAP] =
+            [&halfkp.feature_biases; FINNY_DELTA_CAP];
+        let mut add_len = 0usize;
+        let mut sub_len = 0usize;
+        let mut active_count = 0usize;
+        let mut overflow = false;
+
+        fn push_row<'a>(
+            buf: &mut [&'a [i16; HALFKP_HIDDEN_SIZE]; FINNY_DELTA_CAP],
+            len: &mut usize,
+            weights: &'a [HalfKPFeatureRow],
+            feat_idx: usize,
+            ovf: &mut bool,
+        ) {
+            if feat_idx < HALFKP_INPUT_SIZE {
+                if *len == FINNY_DELTA_CAP {
+                    *ovf = true;
+                    return;
+                }
+                buf[*len] = &weights[feat_idx];
+                *len += 1;
+            }
+        }
+
+        for sq_idx in 0..81 {
+            let new_code = encode_board_piece(pos.board[sq_idx], color);
+            if new_code != 0 {
+                active_count += 1;
+            }
+            let old_code = entry.board[sq_idx];
+            if old_code != new_code {
+                let mapped_sq = match color {
+                    Color::Black => sq_idx,
+                    Color::White => 80 - sq_idx,
+                };
+                let sq_base = k_offset + mapped_sq * 28;
+                if old_code != 0 {
+                    push_row(
+                        &mut sub_rows,
+                        &mut sub_len,
+                        &halfkp.feature_weights,
+                        sq_base + old_code as usize - 1,
+                        &mut overflow,
+                    );
+                }
+                if !overflow && new_code != 0 {
+                    push_row(
+                        &mut add_rows,
+                        &mut add_len,
+                        &halfkp.feature_weights,
+                        sq_base + new_code as usize - 1,
+                        &mut overflow,
+                    );
+                }
+                if overflow {
+                    break;
+                }
+                entry.board[sq_idx] = new_code;
+            }
+        }
+
+        if !overflow {
+            for (side_idx, c) in [(0usize, color), (1usize, color.opposite())] {
+                let c_idx = c.index();
+                for h_idx in 0..7 {
+                    let new_count = (pos.hand[c_idx][h_idx] as usize).min(18);
+                    let old_count = entry.hand[side_idx][h_idx] as usize;
+                    active_count += new_count;
+                    if new_count != old_count {
+                        let hand_base = k_offset
+                            + HALFKP_BOARD_PIECE_FEATURES
+                            + side_idx * HALFKP_HAND_SIDE_STRIDE
+                            + h_idx * 18;
+                        if new_count > old_count {
+                            for k in old_count..new_count {
+                                push_row(
+                                    &mut add_rows,
+                                    &mut add_len,
+                                    &halfkp.feature_weights,
+                                    hand_base + k,
+                                    &mut overflow,
+                                );
+                                if overflow {
+                                    break;
+                                }
+                            }
+                        } else {
+                            for k in new_count..old_count {
+                                push_row(
+                                    &mut sub_rows,
+                                    &mut sub_len,
+                                    &halfkp.feature_weights,
+                                    hand_base + k,
+                                    &mut overflow,
+                                );
+                                if overflow {
+                                    break;
+                                }
+                            }
+                        }
+                        if overflow {
+                            break;
+                        }
+                        entry.hand[side_idx][h_idx] = new_count as u8;
+                    }
+                }
+                if overflow {
+                    break;
+                }
+            }
+        }
+
+        if overflow || add_len + sub_len > active_count {
+            halfkp.compute_accumulator_full_into(pos, color, &mut entry.accumulation);
+            if overflow {
+                entry.sync_state_from_pos(pos, color);
+            }
+        } else if add_len > 0 || sub_len > 0 {
+            halfkp_simd::apply_delta_batches(
+                &mut entry.accumulation,
+                &add_rows[..add_len],
+                &sub_rows[..sub_len],
+            );
+        }
+
+        *dst = entry.accumulation;
+    }
+}
+
 /// 前活性を i32 で保持する堅牢な差分アキュムレータ
 /// - i16 飽和加算の不可逆性を完全に排除し、可逆な線形加減算を保証
 /// - Q6 ClippedReLU [0, 4096] は評価値推論時に適用
@@ -294,6 +542,7 @@ pub struct HalfKPAccumulatorStack {
     slots: Vec<HalfKPAccumulator>,
     dirty: Box<[HalfKPDirtyMove; HALFKP_ACC_STACK_LEN]>,
     ply_slot: Box<[u8; HALFKP_ACC_STACK_LEN]>,
+    finny: HalfKPFinnyTable,
 }
 
 impl Default for HalfKPAccumulatorStack {
@@ -308,29 +557,41 @@ impl HalfKPAccumulatorStack {
             slots: vec![HalfKPAccumulator::empty(); HALFKP_ACC_STACK_LEN],
             dirty: Box::new([HalfKPDirtyMove::Null; HALFKP_ACC_STACK_LEN]),
             ply_slot: Box::new([0u8; HALFKP_ACC_STACK_LEN]),
+            finny: HalfKPFinnyTable::new(),
         }
     }
 
-    /// Total heap bytes owned by the accumulator stack (for memory-budget accounting).
+    /// Exact heap bytes owned by the thread-local Finny Table.
+    pub fn finny_heap_bytes(&self) -> usize {
+        self.finny.heap_bytes()
+    }
+
+    /// Total heap bytes owned by the accumulator stack and Finny Table (for memory-budget accounting).
     pub fn heap_bytes(&self) -> usize {
         self.slots.capacity() * std::mem::size_of::<HalfKPAccumulator>()
             + std::mem::size_of_val(&*self.dirty)
             + std::mem::size_of_val(&*self.ply_slot)
+            + self.finny.heap_bytes()
     }
 
-    /// Resets all slots and dirty descriptors to an uninitialized state.
+    /// Resets all slots, dirty descriptors, and cached Finny Table entries to an uninitialized state.
     pub fn clear(&mut self) {
         for acc in &mut self.slots {
             *acc = HalfKPAccumulator::empty();
         }
         self.dirty.fill(HalfKPDirtyMove::Null);
         self.ply_slot.fill(0);
+        self.finny.clear();
     }
 
-    /// Initializes the root ply (`ply = 0`) via full accumulator computation for both perspectives.
+    /// Initializes the root ply (`ply = 0`) for both perspectives, refreshing through the Finny Table.
     pub fn init_root(&mut self, halfkp: &HalfKPEvaluator, pos: &Position) {
-        halfkp.compute_accumulator_full_into(pos, Color::Black, &mut self.slots[0].accumulation[0]);
-        halfkp.compute_accumulator_full_into(pos, Color::White, &mut self.slots[0].accumulation[1]);
+        self.finny.bind_evaluator(halfkp);
+        for color in [Color::Black, Color::White] {
+            let c_idx = color.index();
+            self.finny
+                .refresh_into(halfkp, pos, color, &mut self.slots[0].accumulation[c_idx]);
+        }
         self.slots[0].computed = [true, true];
         self.dirty[0] = HalfKPDirtyMove::Null;
         self.ply_slot[0] = 0;
@@ -498,7 +759,8 @@ impl HalfKPAccumulatorStack {
     ) {
         let c_idx = color.index();
         let target_slot = self.ply_slot[ply] as usize;
-        halfkp.compute_accumulator_full_into(
+        self.finny.refresh_into(
+            halfkp,
             pos,
             color,
             &mut self.slots[target_slot].accumulation[c_idx],
@@ -1216,5 +1478,52 @@ impl HalfKPEvaluator {
             },
             sha256,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finny_table_populates_caches_falls_back_and_clears_cleanly() {
+        let eval = HalfKPEvaluator::new();
+        let mut finny = HalfKPFinnyTable::new();
+        assert_eq!(finny.heap_bytes(), 2 * 81 * 608);
+        assert!(finny.entries.iter().all(|e| !e.valid));
+        assert_eq!(finny.owner_ptr, 0);
+
+        let pos_a = Position::from_sfen("4k4/9/4P4/9/4r4/9/4G4/4K4/9 b Gp 1").unwrap();
+        let k_b = HalfKPEvaluator::get_king_sq(&pos_a, Color::Black).index();
+        let mut acc = [0i32; HALFKP_HIDDEN_SIZE];
+
+        // 1. Uninitialized entry populates and matches full recomputation
+        finny.refresh_into(&eval, &pos_a, Color::Black, &mut acc);
+        assert!(finny.entries[k_b].valid);
+        assert_eq!(acc, eval.compute_accumulator_full(&pos_a, Color::Black));
+        let ptr_align = finny.entries[k_b].accumulation.as_ptr() as usize;
+        assert_eq!(ptr_align % 32, 0);
+
+        // 2. Identical position produces exact zero-delta cache hit
+        let mut acc2 = [0i32; HALFKP_HIDDEN_SIZE];
+        finny.refresh_into(&eval, &pos_a, Color::Black, &mut acc2);
+        assert_eq!(acc2, acc);
+
+        // 3. Drastically different position with same king square (delta > active) refreshes cleanly
+        let sparse = Position::from_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1").unwrap();
+        let k_b_sparse = HalfKPEvaluator::get_king_sq(&sparse, Color::Black).index();
+        let crowded = Position::from_sfen("4k4/9/9/9/9/9/9/9/4K4 b 18P4L4N4S4G2B2R 1").unwrap();
+        let mut acc_s = [0i32; HALFKP_HIDDEN_SIZE];
+        finny.refresh_into(&eval, &crowded, Color::Black, &mut acc_s);
+        assert_eq!(acc_s, eval.compute_accumulator_full(&crowded, Color::Black));
+        // Moving from 40 features -> 2 features: delta (38 subs) > active (2) triggers full fallback
+        finny.refresh_into(&eval, &sparse, Color::Black, &mut acc_s);
+        assert_eq!(acc_s, eval.compute_accumulator_full(&sparse, Color::Black));
+        assert!(finny.entries[k_b_sparse].valid);
+
+        // 4. clear() invalidates all entries and resets owner pointer
+        finny.clear();
+        assert!(finny.entries.iter().all(|e| !e.valid));
+        assert_eq!(finny.owner_ptr, 0);
     }
 }

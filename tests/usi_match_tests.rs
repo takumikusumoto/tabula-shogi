@@ -8,16 +8,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tabula_shogi::arena::MatchRunner;
-use tabula_shogi::arena::sprt::SprtStatus;
+use tabula_shogi::arena::sprt::{SprtMode, SprtStatus};
 use tabula_shogi::arena::usi_match::{
     EngineSide, EvalSpec, FaultRecord, GameOutcome, HandshakeError, MAX_FAULT_RECORDS,
     PairBreakdown, ProcessUsiSession, RecvError, RepetitionAdjudication, STDERR_MAX_BYTES,
     STDERR_MAX_LINES, SearchControl, SprtSummary, TerminationReason, UsiEngineOptions,
     UsiMatchCliAction, UsiMatchConfig, UsiMatchSummary, UsiSession, adjudicate_fourfold_repetition,
-    format_fault_diagnostic, format_summary, generate_pair_opening, initialize_usi_session,
-    inspect_eval_spec, parse_usi_match_args, play_game_from_position, prepare_new_game,
-    run_match_with_session_factory, run_match_with_sessions, serialize_summary_json,
-    validate_config_preflight, write_summary_json_atomic,
+    format_fault_diagnostic, format_summary, generate_pair_opening, help_text,
+    initialize_usi_session, inspect_eval_spec, load_openings_file, parse_usi_match_args,
+    play_game_from_position, prepare_new_game, run_match_with_session_factory,
+    run_match_with_sessions, serialize_summary_json, validate_config_preflight,
+    write_summary_json_atomic,
 };
 use tabula_shogi::board::Position;
 use tabula_shogi::types::Color;
@@ -440,6 +441,7 @@ fn base_test_config(
         own_book: false,
         concurrency: 1,
         opening_plies,
+        openings_file: None,
         seed: 42,
         max_plies,
         max_pairs,
@@ -3109,11 +3111,13 @@ fn summary_json_escapes_special_chars_handles_non_finite_floats_and_writes_atomi
         },
         sprt: SprtSummary {
             enabled: true,
+            mode: SprtMode::Pentanomial,
             status: Some(SprtStatus::Continue),
             llr: Some(f64::NAN),
             lower_bound: Some(f64::NEG_INFINITY),
             upper_bound: Some(f64::INFINITY),
             evaluated_games: 12,
+            evaluated_pairs: 6,
             min_games: 60,
             accepted: false,
             elo0: -10.0,
@@ -3623,11 +3627,13 @@ fn summary_json_validation_fails_closed_on_broken_symlinks_and_invalid_parents()
         pairs: PairBreakdown::default(),
         sprt: SprtSummary {
             enabled: false,
+            mode: SprtMode::Pentanomial,
             status: None,
             llr: None,
             lower_bound: None,
             upper_bound: None,
             evaluated_games: 0,
+            evaluated_pairs: 0,
             min_games: 60,
             accepted: false,
             elo0: 0.0,
@@ -4296,11 +4302,13 @@ fn arbiter_verifies_bestmove_win_and_reports_declaration_win_in_text_and_json() 
         },
         sprt: SprtSummary {
             enabled: false,
+            mode: SprtMode::Pentanomial,
             status: Some(SprtStatus::Continue),
             llr: Some(0.0),
             lower_bound: Some(-2.944),
             upper_bound: Some(2.944),
             evaluated_games: 2,
+            evaluated_pairs: 1,
             min_games: 0,
             accepted: false,
             elo0: 0.0,
@@ -4436,4 +4444,529 @@ fn arbiter_enforces_official_termination_priority_order() {
     );
     assert_eq!(res_no_moves.outcome, GameOutcome::WhiteWin);
     assert_eq!(res_no_moves.reason, TerminationReason::Checkmate);
+}
+
+#[test]
+fn cli_parses_openings_file_mutually_exclusive_with_opening() {
+    assert!(
+        help_text().contains("--openings-file"),
+        "help text must document --openings-file"
+    );
+
+    // Space-separated and inline --openings-file succeed and set opening_plies=0
+    for argv in [
+        vec!["--base", "b", "--new", "n", "--openings-file", "suite.sfen"],
+        vec!["--base", "b", "--new", "n", "--openings-file=suite.sfen"],
+    ] {
+        match parse_usi_match_args(&args(&argv)).expect("valid --openings-file") {
+            UsiMatchCliAction::Run(cfg) => {
+                assert_eq!(cfg.openings_file.as_deref(), Some("suite.sfen"));
+                assert_eq!(cfg.opening_plies, 0);
+            }
+            UsiMatchCliAction::Help => panic!("unexpected Help"),
+        }
+    }
+
+    // Default random mode preserves openings_file=None and opening_plies=6
+    match parse_usi_match_args(&args(&["--base", "b", "--new", "n"])).expect("default ok") {
+        UsiMatchCliAction::Run(cfg) => {
+            assert_eq!(cfg.openings_file, None);
+            assert_eq!(cfg.opening_plies, 6);
+        }
+        UsiMatchCliAction::Help => panic!("unexpected Help"),
+    }
+
+    // Empty, whitespace-only, missing value, and mutual exclusion with --opening (even default 6)
+    for bad in [
+        vec!["--base", "b", "--new", "n", "--openings-file"],
+        vec!["--base", "b", "--new", "n", "--openings-file", ""],
+        vec!["--base", "b", "--new", "n", "--openings-file", "   "],
+        vec!["--base", "b", "--new", "n", "--openings-file="],
+        vec![
+            "--base",
+            "b",
+            "--new",
+            "n",
+            "--opening",
+            "6",
+            "--openings-file",
+            "suite.sfen",
+        ],
+        vec![
+            "--base",
+            "b",
+            "--new",
+            "n",
+            "--openings-file=suite.sfen",
+            "--opening=4",
+        ],
+        vec![
+            "--base",
+            "b",
+            "--new",
+            "n",
+            "--opening",
+            "0",
+            "--openings-file",
+            "suite.sfen",
+        ],
+    ] {
+        assert!(
+            parse_usi_match_args(&args(&bad)).is_err(),
+            "expected CLI error for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn openings_file_preflight_fails_closed_on_invalid_files_and_sfens() {
+    let dir = TestTempDir::new("usi_match_openings_fail_closed");
+    let dummy_bin = dir.path().join("engine.sh");
+    write_executable_script(&dummy_bin, "#!/usr/bin/env bash\nexit 0\n");
+
+    let run_preflight = |path: &std::path::Path| {
+        let mut cfg = base_test_config(SearchControl::Depth { depth: 1 }, 0, 100, 1);
+        cfg.base_path = dummy_bin.to_string_lossy().into_owned();
+        cfg.new_path = dummy_bin.to_string_lossy().into_owned();
+        cfg.openings_file = Some(path.to_string_lossy().into_owned());
+        validate_config_preflight(&cfg)
+    };
+
+    // Missing file
+    assert!(run_preflight(&dir.path().join("missing.sfen")).is_err());
+
+    // Directory instead of regular file
+    let subdir = dir.path().join("subdir");
+    fs::create_dir(&subdir).unwrap();
+    assert!(run_preflight(&subdir).is_err());
+
+    // Broken symlink
+    #[cfg(unix)]
+    {
+        let broken = dir.path().join("broken.sfen");
+        std::os::unix::fs::symlink(dir.path().join("nonexistent_target.sfen"), &broken).unwrap();
+        assert!(run_preflight(&broken).is_err());
+
+        // Valid symlink to valid file succeeds
+        let target = dir.path().join("valid_target.sfen");
+        fs::write(
+            &target,
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1\n",
+        )
+        .unwrap();
+        let good_link = dir.path().join("good_link.sfen");
+        std::os::unix::fs::symlink(&target, &good_link).unwrap();
+        assert!(run_preflight(&good_link).is_ok());
+
+        // Unreadable file (chmod 000) fails closed when not running as root
+        use std::os::unix::fs::PermissionsExt;
+        let unreadable = dir.path().join("unreadable.sfen");
+        fs::write(
+            &unreadable,
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&unreadable).unwrap().permissions();
+        perms.set_mode(0o000);
+        fs::set_permissions(&unreadable, perms).unwrap();
+        let unreadable_res = run_preflight(&unreadable);
+        // Restore readable permissions before assertions/temp cleanup
+        let mut restore = fs::symlink_metadata(&unreadable).unwrap().permissions();
+        restore.set_mode(0o644);
+        fs::set_permissions(&unreadable, restore).unwrap();
+        if fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("Uid:"))
+                    .map(|l| l.to_string())
+            })
+            .is_some_and(|line| line.split_whitespace().nth(2) != Some("0"))
+        {
+            assert!(
+                unreadable_res.is_err(),
+                "unreadable openings file must fail closed"
+            );
+        }
+    }
+
+    // Empty / whitespace / comment-only files fail closed
+    for (name, content) in [
+        ("empty.sfen", ""),
+        ("ws.sfen", "   \n\t\n"),
+        ("comments.sfen", "# comment 1\n   # comment 2\n"),
+    ] {
+        let p = dir.path().join(name);
+        fs::write(&p, content).unwrap();
+        assert!(
+            run_preflight(&p).is_err(),
+            "expected empty error for {name}"
+        );
+    }
+
+    // Malformed / illegal SFEN cases (all must fail closed before launching engines)
+    let invalid_sfens = [
+        (
+            "too_few_fields",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b",
+        ),
+        (
+            "too_many_fields",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1 extra",
+        ),
+        (
+            "short_row",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSN b - 1",
+        ),
+        (
+            "long_row",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNLP b - 1",
+        ),
+        (
+            "zero_digit_row",
+            "lnsgkgsnl/1r5b1/ppppppppp/09/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+        ),
+        (
+            "missing_king",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSG1GSNL b - 1",
+        ),
+        (
+            "duplicate_king",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/4K4/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+        ),
+        (
+            "bad_turn",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL x - 1",
+        ),
+        (
+            "bad_hand_leading_zero",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b 0P 1",
+        ),
+        (
+            "bad_hand_dangling_num",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b 2 1",
+        ),
+        (
+            "bad_hand_king",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b K 1",
+        ),
+        (
+            "bad_hand_overflow",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b 200P56P 1",
+        ),
+        (
+            "bad_ply_alpha",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - abc",
+        ),
+        (
+            "bad_ply_zero",
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 0",
+        ),
+        // Non-side-to-move king already in check (White king on 5a attacked by Black rook on 5e; White to move would be legal, Black to move is ILLEGAL)
+        ("opponent_in_check", "4k4/9/9/9/4R4/9/9/9/4K4 b - 1"),
+        // Zero legal moves (head-gold checkmate position; Black king has no legal moves)
+        (
+            "zero_legal_moves",
+            "KRRBBPPPP/NNNNLLLLP/9/9/9/9/9/9/8k b - 1",
+        ),
+    ];
+
+    for (name, sfen) in invalid_sfens {
+        let p = dir.path().join(format!("{name}.sfen"));
+        fs::write(
+            &p,
+            format!("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1\n{sfen}\n"),
+        )
+        .unwrap();
+        let err = run_preflight(&p).expect_err(&format!("expected failure for {name}: {sfen}"));
+        assert!(
+            err.contains("line 2"),
+            "error for {name} should report line 2, got: {err}"
+        );
+    }
+
+    // Valid suite with comments, blanks, and CRLF passes
+    let valid_path = dir.path().join("valid_mixed.sfen");
+    fs::write(
+        &valid_path,
+        "# header\r\n\r\nlnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1\r\n\
+         lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 3\r\n",
+    )
+    .unwrap();
+    let suite = load_openings_file(&valid_path, 123).expect("valid mixed suite should load");
+    assert_eq!(suite.len(), 2);
+}
+
+#[test]
+fn openings_file_deterministic_seed_ordering_and_color_swapped_pairs() {
+    let dir = TestTempDir::new("usi_match_openings_seed");
+    let suite_path = dir.path().join("suite.sfen");
+    let sfens = [
+        "lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2",
+        "lnsgkgsnl/1r5b1/ppppppppp/9/9/7P1/PPPPPPP1P/1B5R1/LNSGKGSNL w - 2",
+        "lnsgkgsnl/1r5b1/pppppp1pp/6p2/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 3",
+        "lnsgkgsnl/1r5b1/pp1pppppp/2p6/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL b - 3",
+        "lnsgkgsnl/1r5b1/pppppppp1/8p/9/7P1/PPPPPPP1P/1B5R1/LNSGKGSNL b - 3",
+        "lnsgkgsnl/1r5b1/ppppppppp/9/9/5P3/PPPPP1PPP/1B5R1/LNSGKGSNL w - 2",
+    ];
+    fs::write(&suite_path, format!("{}\n", sfens.join("\n"))).unwrap();
+
+    let s1a = load_openings_file(&suite_path, 42).unwrap();
+    let s1b = load_openings_file(&suite_path, 42).unwrap();
+    assert_eq!(s1a, s1b, "same seed must yield identical permutation");
+
+    let order_a: Vec<usize> = (0..sfens.len()).map(|i| s1a.index_for_pair(i)).collect();
+    let mut different_found = false;
+    for alt_seed in 1..16 {
+        let s_alt = load_openings_file(&suite_path, alt_seed).unwrap();
+        let order_alt: Vec<usize> = (0..sfens.len()).map(|i| s_alt.index_for_pair(i)).collect();
+        if order_alt != order_a {
+            different_found = true;
+            break;
+        }
+    }
+    assert!(
+        different_found,
+        "different seeds should permute opening order"
+    );
+
+    // Verify match plays max_pairs > suite.len() (cycling cleanly), sends exact same position sfen
+    // for both games of each pair with colors reversed, and preserves determinism across runs.
+    let run_once = |seed: usize| {
+        let mut cfg = base_test_config(SearchControl::Depth { depth: 1 }, 0, 100, 8);
+        cfg.openings_file = Some(suite_path.to_string_lossy().into_owned());
+        cfg.seed = seed;
+        cfg.no_sprt = true;
+        let mut base = ScriptedUsiSession::new(vec![vec!["bestmove resign"]; 16]);
+        let mut test = ScriptedUsiSession::new(vec![vec!["bestmove resign"]; 16]);
+        let summary = run_match_with_sessions(&cfg, &mut base, &mut test).expect("match ok");
+        let base_pos: Vec<String> = base
+            .sent
+            .iter()
+            .filter(|s| s.starts_with("position "))
+            .cloned()
+            .collect();
+        let test_pos: Vec<String> = test
+            .sent
+            .iter()
+            .filter(|s| s.starts_with("position "))
+            .cloned()
+            .collect();
+        (summary, base_pos, test_pos)
+    };
+
+    let (sum_a, base_pos_a, test_pos_a) = run_once(42);
+    let (_, base_pos_b, test_pos_b) = run_once(42);
+    assert_eq!(base_pos_a, base_pos_b);
+    assert_eq!(test_pos_a, test_pos_b);
+    assert_eq!(sum_a.pairs_completed, 8);
+    assert_eq!(sum_a.total_games, 16);
+
+    // Every SFEN entry in the suite is side-to-move alternating (b or w); Game 1 (Test=Black) and
+    // Game 2 (Baseline=Black) must send the exact same `position sfen <sfen>` for every pair in order.
+    let suite = load_openings_file(&suite_path, 42).unwrap();
+    assert_eq!(base_pos_a.len(), 8);
+    assert_eq!(test_pos_a.len(), 8);
+    for pair_idx in 0..8 {
+        let expected_cmd = format!("position sfen {}", suite.sfen_for_pair(pair_idx));
+        assert_eq!(
+            base_pos_a[pair_idx], expected_cmd,
+            "pair {pair_idx} Baseline must receive exact seeded opening"
+        );
+        assert_eq!(
+            test_pos_a[pair_idx], expected_cmd,
+            "pair {pair_idx} Test must receive exact same seeded opening with colors reversed"
+        );
+        assert_eq!(sum_a.games[pair_idx * 2].test_color, Color::Black);
+        assert_eq!(sum_a.games[pair_idx * 2 + 1].test_color, Color::White);
+    }
+}
+
+#[test]
+fn usi_match_pentanomial_sprt_and_additive_json_summary() {
+    let dir = TestTempDir::new("usi_match_pentanomial_json");
+    let suite_path = dir.path().join("suite.sfen");
+    fs::write(
+        &suite_path,
+        "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1\n",
+    )
+    .unwrap();
+
+    // 1. Passing Pentanomial SPRT run using --openings-file
+    let mut cfg = base_test_config(SearchControl::Depth { depth: 1 }, 0, 2, 50);
+    cfg.openings_file = Some(suite_path.to_string_lossy().into_owned());
+    cfg.min_games = 10;
+    cfg.elo0 = 0.0;
+    cfg.elo1 = 50.0;
+    let mut base = RepeatingMockSession::new(RepeatingPolicy::AlwaysResign);
+    let mut test = RepeatingMockSession::new(RepeatingPolicy::LegalTwoPly);
+    let summary = run_match_with_sessions(&cfg, &mut base, &mut test).expect("pass run ok");
+    assert_eq!(summary.sprt.mode, SprtMode::Pentanomial);
+    assert_eq!(summary.sprt.status, Some(SprtStatus::Pass));
+    assert!(summary.sprt.accepted);
+    assert_eq!(summary.sprt.evaluated_pairs, summary.pairs_completed);
+    assert_eq!(summary.sprt.evaluated_games, summary.pairs_completed * 2);
+
+    let text = format_summary(&cfg, &summary);
+    assert!(
+        text.contains("file="),
+        "human summary must show file=:\n{text}"
+    );
+    assert!(
+        text.contains("model=pentanomial"),
+        "human summary must show model=pentanomial:\n{text}"
+    );
+    assert!(
+        text.contains("pairs="),
+        "human summary must show pairs=:\n{text}"
+    );
+
+    let json = serialize_summary_json(&cfg, &summary);
+    let parsed = parse_json_strict(&json).expect("valid RFC 8259 JSON");
+
+    // Existing keys preserved + new additive keys present
+    assert_eq!(parsed.get("config").get("opening_plies").as_f64(), 0.0);
+    assert_eq!(
+        parsed.get("config").get("openings_file").as_str(),
+        suite_path.to_string_lossy().as_ref()
+    );
+    let sprt = parsed.get("sprt");
+    assert_eq!(sprt.get("model").as_str(), "pentanomial");
+    assert_eq!(sprt.get("status").as_str(), "pass");
+    assert!(sprt.get("accepted").as_bool());
+    assert_eq!(
+        sprt.get("evaluated_pairs").as_f64(),
+        summary.pairs_completed as f64
+    );
+    let penta = sprt.get("pentanomial");
+    assert_eq!(penta.get("ll").as_f64(), summary.pairs.ll as f64);
+    assert_eq!(penta.get("ld").as_f64(), summary.pairs.ld as f64);
+    assert_eq!(
+        penta.get("wl_plus_dd").as_f64(),
+        summary.pairs.wl_plus_dd() as f64
+    );
+    assert_eq!(penta.get("wd").as_f64(), summary.pairs.wd as f64);
+    assert_eq!(penta.get("ww").as_f64(), summary.pairs.ww as f64);
+
+    // 2. --max-faults still blocks acceptance even if Test Engine wins every game by fault
+    let mut cfg_fault = cfg.clone();
+    cfg_fault.min_games = 2;
+    cfg_fault.max_faults = Some(1);
+    let mut b_fault = ScriptedUsiSession::new(vec![vec!["bestmove 9a9a"], vec!["bestmove 9a9a"]]);
+    let mut t_win = RepeatingMockSession::new(RepeatingPolicy::LegalTwoPly);
+    let sum_fault = run_match_with_sessions(&cfg_fault, &mut b_fault, &mut t_win)
+        .expect("fault match should stop cleanly");
+    assert!(sum_fault.fault_limit_reached);
+    assert!(sum_fault.stopped_early);
+    assert!(!sum_fault.sprt.accepted);
+    assert_eq!(sum_fault.sprt.mode, SprtMode::Pentanomial);
+    assert_eq!(sum_fault.total_faults, 2);
+}
+
+#[test]
+fn cli_binary_e2e_openings_file_fails_closed_before_spawning_engines() {
+    let dir = TestTempDir::new("usi_match_openings_cli_e2e");
+    let marker = dir.path().join("engine_spawned.marker");
+    let engine_script = dir.path().join("fake_engine.sh");
+    let body = format!(
+        r#"#!/usr/bin/env bash
+set -u
+echo spawned >> '{}'
+while IFS= read -r line; do
+  case "$line" in
+    usi) echo "id name FakeOpenings"; echo "usiok" ;;
+    isready) echo "readyok" ;;
+    go*) echo "bestmove resign" ;;
+    quit) exit 0 ;;
+  esac
+done
+"#,
+        marker.display()
+    );
+    write_executable_script(&engine_script, &body);
+
+    let bin = env!("CARGO_BIN_EXE_tabula-shogi");
+
+    // Bad SFEN must fail closed BEFORE spawning either engine binary.
+    let bad_suite = dir.path().join("bad.sfen");
+    fs::write(&bad_suite, "4k4/9/9/9/4R4/9/9/9/4K4 b - 1\n").unwrap();
+    let bad_out = Command::new(bin)
+        .args([
+            "usi-match",
+            "--base",
+            engine_script.to_str().unwrap(),
+            "--new",
+            engine_script.to_str().unwrap(),
+            "--openings-file",
+            bad_suite.to_str().unwrap(),
+            "--depth",
+            "1",
+            "--max-pairs",
+            "1",
+        ])
+        .output()
+        .expect("spawn usi-match");
+    assert!(
+        !bad_out.status.success(),
+        "bad openings suite must exit non-zero"
+    );
+    assert!(
+        !marker.exists(),
+        "engine binary must not be spawned when --openings-file fails preflight"
+    );
+
+    // Valid SFEN suite runs end-to-end and writes valid additive summary JSON.
+    let good_suite = dir.path().join("good.sfen");
+    fs::write(
+        &good_suite,
+        "# Test suite\n\
+         lnsgkgsnl/1r5b1/ppppppppp/9/9/2P6/PP1PPPPPP/1B5R1/LNSGKGSNL w - 2\n\
+         lnsgkgsnl/1r5b1/ppppppppp/9/9/7P1/PPPPPPP1P/1B5R1/LNSGKGSNL w - 2\n",
+    )
+    .unwrap();
+    let json_path = dir.path().join("summary.json");
+    let good_out = Command::new(bin)
+        .args([
+            "usi-match",
+            "--base",
+            engine_script.to_str().unwrap(),
+            "--new",
+            engine_script.to_str().unwrap(),
+            "--openings-file",
+            good_suite.to_str().unwrap(),
+            "--seed",
+            "7",
+            "--depth",
+            "1",
+            "--concurrency",
+            "2",
+            "--max-pairs",
+            "2",
+            "--summary-json",
+            json_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn usi-match");
+    assert!(
+        good_out.status.success(),
+        "valid openings match failed: {}",
+        String::from_utf8_lossy(&good_out.stderr)
+    );
+    let raw_json = fs::read_to_string(&json_path).expect("summary json written");
+    let parsed = parse_json_strict(&raw_json).expect("valid RFC 8259 JSON");
+    assert_eq!(parsed.get("results").get("pairs_completed").as_f64(), 2.0);
+    assert_eq!(parsed.get("results").get("total_games").as_f64(), 4.0);
+    assert_eq!(parsed.get("sprt").get("model").as_str(), "pentanomial");
+    assert_eq!(
+        parsed.get("config").get("openings_file").as_str(),
+        good_suite.to_str().unwrap()
+    );
+    assert_eq!(
+        parsed
+            .get("sprt")
+            .get("pentanomial")
+            .get("wl_plus_dd")
+            .as_f64(),
+        2.0
+    );
 }

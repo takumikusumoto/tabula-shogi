@@ -1,8 +1,10 @@
 use crate::arena::match_runner::MatchRunner;
 use crate::arena::sprt::{
-    Sprt, SprtConfig, SprtStatus, elo_diff_from_win_rate, evaluate_promotion_verdict, win_rate,
+    Sprt, SprtConfig, SprtMode, SprtStatus, elo_diff_from_win_rate, evaluate_promotion_verdict,
+    win_rate,
 };
 use crate::arena::usi_match::cli::{SearchControl, UsiMatchConfig};
+use crate::arena::usi_match::openings::{OpeningSuite, load_openings_file};
 use crate::arena::usi_match::session::{
     EngineSide, HandshakeError, ProcessUsiSession, RecvError, UsiEngineOptions, UsiSession,
     prepare_new_game,
@@ -13,6 +15,7 @@ use crate::movegen::MoveGenerator;
 use crate::types::{Color, Move};
 use std::fmt;
 use std::io::{self, Write};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
@@ -341,11 +344,13 @@ impl PairBreakdown {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SprtSummary {
     pub enabled: bool,
+    pub mode: SprtMode,
     pub status: Option<SprtStatus>,
     pub llr: Option<f64>,
     pub lower_bound: Option<f64>,
     pub upper_bound: Option<f64>,
     pub evaluated_games: usize,
+    pub evaluated_pairs: usize,
     pub min_games: usize,
     pub accepted: bool,
     pub elo0: f64,
@@ -1076,7 +1081,7 @@ impl MatchAggregator {
         let sprt = if config.no_sprt {
             None
         } else {
-            Some(Sprt::new(SprtConfig {
+            Some(Sprt::new_pentanomial(SprtConfig {
                 elo0: config.elo0,
                 elo1: config.elo1,
                 alpha: config.alpha,
@@ -1138,7 +1143,7 @@ impl MatchAggregator {
         self.pairs.record_pair(pair_wins, pair_losses, pair_draws);
 
         let sprt_decided = if let Some(ref mut sprt) = self.sprt {
-            sprt.record_batch(pair_wins, pair_losses, pair_draws);
+            sprt.record_pair(pair_wins, pair_losses, pair_draws);
             sprt.is_decided()
         } else {
             false
@@ -1191,11 +1196,13 @@ impl MatchAggregator {
         let sprt = match self.sprt {
             Some(ref s) => SprtSummary {
                 enabled: true,
+                mode: s.mode(),
                 status: Some(s.status),
                 llr: Some(s.llr),
                 lower_bound: Some(s.lower_bound),
                 upper_bound: Some(s.upper_bound),
                 evaluated_games: s.total_games(),
+                evaluated_pairs: s.total_pairs(),
                 min_games: self.min_games,
                 accepted,
                 elo0: self.elo0,
@@ -1205,11 +1212,13 @@ impl MatchAggregator {
             },
             None => SprtSummary {
                 enabled: false,
+                mode: SprtMode::Pentanomial,
                 status: None,
                 llr: None,
                 lower_bound: None,
                 upper_bound: None,
                 evaluated_games: 0,
+                evaluated_pairs: 0,
                 min_games: self.min_games,
                 accepted: false,
                 elo0: self.elo0,
@@ -1249,20 +1258,58 @@ fn restart_offending_session(side: EngineSide, session: &mut dyn UsiSession) -> 
     Ok(())
 }
 
+pub(crate) fn load_optional_openings(
+    config: &UsiMatchConfig,
+) -> Result<Option<OpeningSuite>, String> {
+    if config.openings_file.is_some() && config.opening_plies > 0 {
+        return Err(
+            "Conflicting opening source options: openings_file and opening_plies > 0 cannot both be set (fail-closed)."
+                .to_string(),
+        );
+    }
+    match config.openings_file {
+        Some(ref path) => Ok(Some(load_openings_file(Path::new(path), config.seed)?)),
+        None => Ok(None),
+    }
+}
+
+enum PairOpening<'a> {
+    Suite { sfen: &'a str },
+    Generated { moves: Vec<Move> },
+}
+
 fn play_pair_with_recovery(
     config: &UsiMatchConfig,
     pair_index: usize,
+    opening_suite: Option<&OpeningSuite>,
     base_session: &mut dyn UsiSession,
     test_session: &mut dyn UsiSession,
 ) -> Result<(GameResult, GameResult), String> {
-    let (opening_seed, opening_moves) =
-        generate_pair_opening(config.seed, pair_index, config.opening_plies);
+    let (opening_seed, opening) = match opening_suite {
+        Some(suite) => (
+            MatchRunner::opening_seed(config.seed, pair_index),
+            PairOpening::Suite {
+                sfen: suite.sfen_for_pair(pair_index),
+            },
+        ),
+        None => {
+            let (seed, moves) =
+                generate_pair_opening(config.seed, pair_index, config.opening_plies);
+            (seed, PairOpening::Generated { moves })
+        }
+    };
 
     let mut run_one = |game_in_pair: u8, test_color: Color| -> Result<GameResult, String> {
-        let mut pos = Position::startpos();
-        for &mv in &opening_moves {
-            pos.do_move(mv);
-        }
+        let (pos, opening_moves): (Position, &[Move]) = match opening {
+            PairOpening::Suite { sfen } => (Position::from_sfen(sfen)?, &[]),
+            PairOpening::Generated { ref moves } => {
+                let mut p = Position::startpos();
+                for &mv in moves {
+                    p.do_move(mv);
+                }
+                (p, moves.as_slice())
+            }
+        };
 
         let result = play_game_from_position(
             config,
@@ -1271,7 +1318,7 @@ fn play_pair_with_recovery(
             opening_seed,
             test_color,
             pos,
-            &opening_moves,
+            opening_moves,
             base_session,
             test_session,
         );
@@ -1297,17 +1344,24 @@ fn play_pair_with_recovery(
 }
 
 /// Runs up to `config.max_pairs` color-swapped pairs sequentially using the injected sessions,
-/// updating pair-level SPRT and stopping early on `Pass` / `Fail` unless `config.no_sprt` is set.
+/// updating pair-level Pentanomial SPRT and stopping early on `Pass` / `Fail` unless
+/// `config.no_sprt` is set.
 pub fn run_match_with_sessions(
     config: &UsiMatchConfig,
     base_session: &mut dyn UsiSession,
     test_session: &mut dyn UsiSession,
 ) -> Result<UsiMatchSummary, String> {
+    let opening_suite = load_optional_openings(config)?;
     let mut agg = MatchAggregator::new(config);
 
     for pair_index in 0..config.max_pairs {
-        let (game1, game2) =
-            play_pair_with_recovery(config, pair_index, base_session, test_session)?;
+        let (game1, game2) = play_pair_with_recovery(
+            config,
+            pair_index,
+            opening_suite.as_ref(),
+            base_session,
+            test_session,
+        )?;
         if agg.record_completed_pair(game1, game2) {
             break;
         }
@@ -1332,6 +1386,7 @@ where
     B: UsiSession,
     T: UsiSession,
 {
+    let opening_suite = load_optional_openings(config)?;
     let worker_count = config.concurrency.min(config.max_pairs).max(1);
     let mut workers = Vec::with_capacity(worker_count);
     for worker_id in 0..worker_count {
@@ -1342,6 +1397,7 @@ where
     let stop_flag = AtomicBool::new(false);
     let aggregator = Mutex::new(MatchAggregator::new(config));
     let fatal_error: Mutex<Option<String>> = Mutex::new(None);
+    let opening_suite_ref = opening_suite.as_ref();
 
     thread::scope(|scope| {
         for (mut base_session, mut test_session) in workers {
@@ -1363,6 +1419,7 @@ where
                     match play_pair_with_recovery(
                         config,
                         pair_index,
+                        opening_suite_ref,
                         &mut base_session,
                         &mut test_session,
                     ) {

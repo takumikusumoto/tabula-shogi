@@ -82,6 +82,7 @@ pub struct UsiMatchConfig {
     pub own_book: bool,
     pub concurrency: usize,
     pub opening_plies: usize,
+    pub openings_file: Option<String>,
     pub seed: usize,
     pub max_plies: usize,
     pub max_pairs: usize,
@@ -134,6 +135,7 @@ SEARCH CONTROL (mutually exclusive; default: Fischer 10000ms + 100ms):
 MATCH & SPRT OPTIONS:
         --concurrency <N>       Number of parallel worker engine pairs [default: 8]
         --opening <PLIES>       Deterministic random opening plies [default: 6]
+        --openings-file <PATH>  File-backed SFEN Opening Suite (mutually exclusive with --opening)
         --seed <N>              Deterministic opening seed (matches MatchRunner) [default: 0]
         --max-plies <N>         Maximum plies before draw adjudication [default: 320]
         --max-pairs <N>         Maximum number of color-swapped pairs to play [default: 500]
@@ -320,6 +322,8 @@ pub fn parse_usi_match_args(args: &[String]) -> Result<UsiMatchCliAction, String
     let mut own_book: bool = DEFAULT_OWN_BOOK;
     let mut concurrency: usize = DEFAULT_CONCURRENCY;
     let mut opening_plies: usize = DEFAULT_OPENING_PLIES;
+    let mut opening_specified: bool = false;
+    let mut openings_file: Option<String> = None;
     let mut seed: usize = DEFAULT_SEED;
     let mut max_plies: usize = DEFAULT_MAX_PLIES;
     let mut max_pairs: usize = DEFAULT_MAX_PAIRS;
@@ -398,6 +402,14 @@ pub fn parse_usi_match_args(args: &[String]) -> Result<UsiMatchCliAction, String
             "--opening" => {
                 let raw = take_value(&mut i, inline_val, "--opening")?;
                 opening_plies = parse_usize("--opening", &raw)?;
+                opening_specified = true;
+            }
+            "--openings-file" => {
+                let raw = take_value(&mut i, inline_val, "--openings-file")?;
+                if raw.trim().is_empty() {
+                    return Err("Option '--openings-file' must not be empty.".to_string());
+                }
+                openings_file = Some(raw);
             }
             "--seed" => {
                 let raw = take_value(&mut i, inline_val, "--seed")?;
@@ -539,6 +551,16 @@ pub fn parse_usi_match_args(args: &[String]) -> Result<UsiMatchCliAction, String
         }
     };
 
+    if openings_file.is_some() && opening_specified {
+        return Err(
+            "Conflicting opening source options: specify at most one of --opening or --openings-file."
+                .to_string(),
+        );
+    }
+    if openings_file.is_some() {
+        opening_plies = 0;
+    }
+
     if elo0 >= elo1 {
         return Err(format!(
             "Invalid SPRT bounds: --elo0 ({elo0}) must be strictly less than --elo1 ({elo1})."
@@ -568,6 +590,7 @@ pub fn parse_usi_match_args(args: &[String]) -> Result<UsiMatchCliAction, String
         own_book,
         concurrency,
         opening_plies,
+        openings_file,
         seed,
         max_plies,
         max_pairs,
@@ -589,6 +612,7 @@ pub fn parse_usi_match_args(args: &[String]) -> Result<UsiMatchCliAction, String
 pub fn validate_config_preflight(config: &UsiMatchConfig) -> Result<(), String> {
     validate_engine_binary("--base", &config.base_path)?;
     validate_engine_binary("--new", &config.new_path)?;
+    crate::arena::usi_match::arbiter::load_optional_openings(config)?;
     if let Some(ref json_path) = config.summary_json {
         crate::arena::usi_match::summary::validate_summary_json_target(Path::new(json_path))?;
     }

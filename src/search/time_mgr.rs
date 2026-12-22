@@ -41,6 +41,23 @@ const TIME_DIVISOR_BYOYOMI: u64 = 30;
 const TIME_DIVISOR_NORMAL: u64 = 35;
 const MAX_ALLOC_RATIO: u64 = 3;
 
+const DFPN_BASE_MAX_MS: u64 = 50;
+pub(crate) const DFPN_BASE_MAX_NODES: u32 = 50_000;
+/// Minimum target move duration before root df-pn may expand beyond the tight STC ceiling.
+/// Keeps STC (`10s + 0.1s` -> ~385 ms), 1s byoyomi (~934 ms), and 2s byoyomi (~1867 ms) tight,
+/// while enabling expansion for 3s–10s byoyomi and ample LTC clocks (`60s + 0.6s` -> ~2314 ms).
+const DFPN_EXPAND_MIN_TARGET_MS: u64 = 2_000;
+const DFPN_EXPAND_MAX_MS: u64 = 500;
+const DFPN_EXPAND_MAX_NODES: u32 = 1_000_000;
+const DFPN_EXPAND_NODES_PER_MS: u64 = 2_000;
+
+/// Dynamic time and node budget for root-only df-pn mate pre-search.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DfpnBudget {
+    pub deadline: Option<Instant>,
+    pub max_nodes: u32,
+}
+
 impl TimeManager {
     pub fn new(tc: &TimeControl, us: Color) -> Self {
         let start_time = Instant::now();
@@ -137,17 +154,51 @@ impl TimeManager {
         self.start_time.elapsed() >= self.hard_limit
     }
 
-    /// 事前詰み探索 (df-pn precheck) に割り当てるハード締切
+    /// 事前詰み探索 (df-pn precheck) に割り当てる保守的ハード締切（上限 50ms）
     /// 無制限探索では `None`（ノード上限のみ）、時間制限探索では残り予算のごく一部（上限 50ms）に制限する。
     #[inline]
     pub fn dfpn_deadline(&self) -> Option<Instant> {
+        self.dfpn_budget(false).deadline
+    }
+
+    /// 事前詰み探索 (root df-pn precheck) の動的予算（締切とノード上限）を返す。
+    ///
+    /// - 無制限・固定深さ・ノード制限探索: `deadline = None`, `max_nodes = 50_000`（呼び出し側で上書き可）
+    /// - 短時間対局（STC `10s + 0.1s`、秒読み `< 3s` など `target_duration < 2000ms`）または
+    ///   `king_danger == false`: 従来どおり `<= 50 ms` / `<= 50,000` ノードに厳格制限する
+    /// - 長秒読み（`3s–10s`）または十分な LTC 持ち時間（`target_duration >= 2000ms`）かつ
+    ///   `king_danger == true`: `target_duration / 8` かつ `hard_limit / 4` の範囲内で
+    ///   最大 `500 ms` / `1,000,000` ノードまで段階的に拡張する
+    #[inline]
+    pub fn dfpn_budget(&self, king_danger: bool) -> DfpnBudget {
         if self.is_infinite {
-            return None;
+            return DfpnBudget {
+                deadline: None,
+                max_nodes: DFPN_BASE_MAX_NODES,
+            };
         }
-        let budget = (self.target_duration / 8)
-            .min(self.hard_limit / 4)
-            .min(Duration::from_millis(50));
-        Some(self.start_time + budget)
+        let raw_budget = (self.target_duration / 8).min(self.hard_limit / 4);
+        let allow_expand =
+            king_danger && self.target_duration >= Duration::from_millis(DFPN_EXPAND_MIN_TARGET_MS);
+        let max_ms = if allow_expand {
+            DFPN_EXPAND_MAX_MS
+        } else {
+            DFPN_BASE_MAX_MS
+        };
+        let budget = raw_budget.min(Duration::from_millis(max_ms));
+        let max_nodes = if allow_expand {
+            let scaled = (budget.as_millis() as u64).saturating_mul(DFPN_EXPAND_NODES_PER_MS);
+            scaled.clamp(
+                u64::from(DFPN_BASE_MAX_NODES),
+                u64::from(DFPN_EXPAND_MAX_NODES),
+            ) as u32
+        } else {
+            DFPN_BASE_MAX_NODES
+        };
+        DfpnBudget {
+            deadline: Some(self.start_time + budget),
+            max_nodes,
+        }
     }
 
     pub fn elapsed_ms(&self) -> u64 {
@@ -263,5 +314,115 @@ mod tests {
 
         // Plain `go` without any arguments preserves the 2-second fallback
         assert!(!TimeManager::new(&TimeControl::default(), Color::Black).is_infinite);
+    }
+
+    #[test]
+    fn dfpn_budget_keeps_stc_tight_and_expands_for_long_byoyomi_and_ltc_with_king_danger() {
+        let budget_ms = |tm: &TimeManager, king_danger: bool| -> (u64, u32) {
+            let b = tm.dfpn_budget(king_danger);
+            let ms = b
+                .deadline
+                .expect("timed search must set deadline")
+                .saturating_duration_since(tm.start_time)
+                .as_millis() as u64;
+            (ms, b.max_nodes)
+        };
+
+        // STC 10s + 0.1s: strictly <= 50 ms / <= 50k nodes even with king_danger
+        let tm_stc = TimeManager::new(
+            &TimeControl {
+                btime: Some(10_000),
+                wtime: Some(10_000),
+                binc: Some(100),
+                winc: Some(100),
+                ..Default::default()
+            },
+            Color::Black,
+        );
+        let (stc_ms, stc_nodes) = budget_ms(&tm_stc, true);
+        assert!(stc_ms <= 50, "STC budget {stc_ms} ms must stay <= 50 ms");
+        assert!(stc_nodes <= 50_000);
+
+        // 1s byoyomi: stays tight even with king_danger
+        let tm_byo1 = TimeManager::new(
+            &TimeControl {
+                byoyomi: Some(1_000),
+                ..Default::default()
+            },
+            Color::Black,
+        );
+        let (byo1_ms, byo1_nodes) = budget_ms(&tm_byo1, true);
+        assert!(byo1_ms <= 50);
+        assert_eq!(byo1_nodes, 50_000);
+
+        // 3s byoyomi: expands only when king_danger is true
+        let tm_byo3 = TimeManager::new(
+            &TimeControl {
+                byoyomi: Some(3_000),
+                ..Default::default()
+            },
+            Color::Black,
+        );
+        let (byo3_quiet_ms, byo3_quiet_nodes) = budget_ms(&tm_byo3, false);
+        assert_eq!(byo3_quiet_ms, 50);
+        assert_eq!(byo3_quiet_nodes, 50_000);
+        let (byo3_danger_ms, byo3_danger_nodes) = budget_ms(&tm_byo3, true);
+        assert!(
+            (300..=500).contains(&byo3_danger_ms),
+            "3s byoyomi danger budget {byo3_danger_ms} ms should be in 300..=500 ms"
+        );
+        assert!(
+            (300_000..=1_000_000).contains(&byo3_danger_nodes),
+            "3s byoyomi danger nodes {byo3_danger_nodes} should be in 300k..=1M"
+        );
+
+        // 10s byoyomi: capped at 500 ms / 1,000,000 nodes
+        let tm_byo10 = TimeManager::new(
+            &TimeControl {
+                byoyomi: Some(10_000),
+                ..Default::default()
+            },
+            Color::Black,
+        );
+        let (byo10_ms, byo10_nodes) = budget_ms(&tm_byo10, true);
+        assert_eq!(byo10_ms, 500);
+        assert_eq!(byo10_nodes, 1_000_000);
+
+        // LTC 60s + 0.6s: expands when king_danger is true, respects target/8 and <= 500 ms
+        let tm_ltc = TimeManager::new(
+            &TimeControl {
+                btime: Some(60_000),
+                wtime: Some(60_000),
+                binc: Some(600),
+                winc: Some(600),
+                ..Default::default()
+            },
+            Color::Black,
+        );
+        let (ltc_quiet_ms, ltc_quiet_nodes) = budget_ms(&tm_ltc, false);
+        assert_eq!(ltc_quiet_ms, 50);
+        assert_eq!(ltc_quiet_nodes, 50_000);
+        let (ltc_danger_ms, ltc_danger_nodes) = budget_ms(&tm_ltc, true);
+        assert!(
+            (250..=500).contains(&ltc_danger_ms),
+            "LTC danger budget {ltc_danger_ms} ms should expand safely"
+        );
+        assert!(ltc_danger_ms <= (tm_ltc.target_duration / 8).as_millis() as u64);
+        assert!(
+            (300_000..=1_000_000).contains(&ltc_danger_nodes),
+            "LTC danger nodes {ltc_danger_nodes} should be in 300k..=1M"
+        );
+
+        // Infinite search returns None deadline
+        let tm_inf = TimeManager::new(
+            &TimeControl {
+                infinite: true,
+                ..Default::default()
+            },
+            Color::Black,
+        );
+        let inf_b = tm_inf.dfpn_budget(true);
+        assert!(inf_b.deadline.is_none());
+        assert_eq!(inf_b.max_nodes, 50_000);
     }
 }

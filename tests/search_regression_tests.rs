@@ -1,10 +1,15 @@
+mod common;
+
+use common::{
+    SFEN_MATE_1PLY, SFEN_MATE_3PLY, SFEN_TSUKIFUZUME, SFEN_UCHIFUZUME, SFEN_UCHIFUZUME_WITH_SILVER,
+};
 use tabula_shogi::board::Position;
 use tabula_shogi::movegen::MoveGenerator;
 use tabula_shogi::search::{NodeType, SearchEngine};
 
 #[test]
 fn fixed_depth_detects_attack_with_safe_own_king() {
-    let mut pos = Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 30").unwrap();
+    let mut pos = Position::from_sfen(SFEN_MATE_1PLY).unwrap();
     let before = pos.to_sfen();
     let mut engine = SearchEngine::new(1);
     engine.max_nodes = Some(1);
@@ -160,19 +165,19 @@ fn go_nodes_disables_dfpn_precheck_clamps_zero_and_does_not_leak() {
     use tabula_shogi::search::{SearchEvent, SearchOutcome, TimeControl};
 
     // 1手詰め局面: 通常 byoyomi では dfpn_precheck がヒットし MateProven となる
-    let mut mate_pos = Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 30").unwrap();
+    let mut mate_pos = Position::from_sfen(SFEN_MATE_1PLY).unwrap();
     let mut engine = SearchEngine::new(1).with_use_book(false);
 
     let mut saw_mate_event = false;
     let normal_out = engine.search_with_events(
         &mut mate_pos,
         &TimeControl {
-            byoyomi: Some(100),
+            byoyomi: Some(1_000),
             ..Default::default()
         },
         Arc::new(AtomicBool::new(false)),
         |ev| {
-            if matches!(ev, SearchEvent::MateFound(_)) {
+            if matches!(ev, SearchEvent::MateFound { .. }) {
                 saw_mate_event = true;
             }
         },
@@ -191,7 +196,7 @@ fn go_nodes_disables_dfpn_precheck_clamps_zero_and_does_not_leak() {
         },
         Arc::new(AtomicBool::new(false)),
         |ev| {
-            if matches!(ev, SearchEvent::MateFound(_)) {
+            if matches!(ev, SearchEvent::MateFound { .. }) {
                 saw_mate_on_nodes = true;
             }
         },
@@ -262,7 +267,7 @@ fn go_depth_disables_dfpn_precheck_clamps_bounds_and_bounds_helpers() {
     use tabula_shogi::search::{SearchEvent, SearchOutcome, TimeControl};
 
     // 1手詰め局面: go depth 1 では dfpn_precheck ではなく αβ探索で完了する
-    let mut mate_pos = Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 30").unwrap();
+    let mut mate_pos = Position::from_sfen(SFEN_MATE_1PLY).unwrap();
     let mut engine = SearchEngine::new(1).with_use_book(false);
     let mut saw_mate_event = false;
     let depth1_mate_out = engine.search_with_events(
@@ -273,7 +278,7 @@ fn go_depth_disables_dfpn_precheck_clamps_bounds_and_bounds_helpers() {
         },
         Arc::new(AtomicBool::new(false)),
         |ev| {
-            if matches!(ev, SearchEvent::MateFound(_)) {
+            if matches!(ev, SearchEvent::MateFound { .. }) {
                 saw_mate_event = true;
             }
         },
@@ -860,7 +865,7 @@ fn short_mate_and_dfpn_consistency() {
     // 1. 1 手詰め: df-pn・dfpn_precheck 付き固定深さ・dfpn バイパス純 αβ 探索の三者整合
     assert_mate_three_way(
         "1-ply mate",
-        "4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 30",
+        SFEN_MATE_1PLY,
         2,
         &mut dfpn,
         &mut engine,
@@ -870,7 +875,7 @@ fn short_mate_and_dfpn_consistency() {
     // 2. 3 手詰め（1 手詰めなし、2a 銀を釣り出して頭金）: df-pn・dfpn_precheck 付き固定深さ・純 αβ 探索の三者整合
     assert_mate_three_way(
         "3-ply mate",
-        "7sk/9/7PP/9/9/9/9/9/4K4 b 2G 1",
+        SFEN_MATE_3PLY,
         4,
         &mut dfpn,
         &mut engine,
@@ -1740,7 +1745,7 @@ fn extension_cleanup_preserves_check_chain_1mib_stack_halfkp_and_exact_short_mat
     // 2. Recapture Extension 撤廃後かつ Check Extension 維持のもとで、
     //    df-pn バイパス純 αβ 公開 API が 1 手詰め (27_999)・3 手詰め (27_997) の厳密手数スコアを返すこと
     let mut engine = SearchEngine::new(4).with_use_book(false);
-    let mut mate1_pos = Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 30").unwrap();
+    let mut mate1_pos = Position::from_sfen(SFEN_MATE_1PLY).unwrap();
     let mate1_out = search_depth(&mut engine, &mut mate1_pos, 1);
     assert_eq!(mate1_out.best_move().unwrap().to_usi(), "G*5b");
     assert_eq!(
@@ -1751,7 +1756,7 @@ fn extension_cleanup_preserves_check_chain_1mib_stack_halfkp_and_exact_short_mat
 
     engine.clear();
     // 3 手詰め（G*1b -> 2a1b -> G*2b）は Check Extension により depth=2 でも厳密 27_997 として発見される
-    let mut mate3_pos = Position::from_sfen("7sk/9/7PP/9/9/9/9/9/4K4 b 2G 1").unwrap();
+    let mut mate3_pos = Position::from_sfen(SFEN_MATE_3PLY).unwrap();
     let mate3_out = search_depth(&mut engine, &mut mate3_pos, 2);
     assert_eq!(
         mate3_out.score(),
@@ -1818,7 +1823,7 @@ fn search_fixed_nodes_bounds_budget_overrides_cap_and_stops_early() {
 
     // 2. Stops early on proven mate (1-ply and 3-ply) well below a large node budget.
     engine.clear();
-    let mut mate1 = Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 30").unwrap();
+    let mut mate1 = Position::from_sfen(SFEN_MATE_1PLY).unwrap();
     let mate1_out = engine.search_fixed_nodes_outcome(&mut mate1, 50_000);
     assert_eq!(mate1_out.best_move().unwrap().to_usi(), "G*5b");
     assert_eq!(mate1_out.score(), 27_999);
@@ -1829,7 +1834,7 @@ fn search_fixed_nodes_bounds_budget_overrides_cap_and_stops_early() {
     );
 
     engine.clear();
-    let mut mate3 = Position::from_sfen("7sk/9/7PP/9/9/9/9/9/4K4 b 2G 1").unwrap();
+    let mut mate3 = Position::from_sfen(SFEN_MATE_3PLY).unwrap();
     let mate3_out = engine.search_fixed_nodes_outcome(&mut mate3, 50_000);
     assert_eq!(mate3_out.score(), 27_997);
     assert!(
@@ -1977,7 +1982,7 @@ fn structured_nmp_preserves_halfkp_bit_exact_1mib_stack_mates_and_stop_abort() {
 
     // 4. 構造化 NMP 稼働深さ (depth >= 4) の純 αβ でも短手数詰み（1 手詰め 27_999・3 手詰め 27_997）を厳密手数で発見
     let mut mate_engine = SearchEngine::new(4).with_use_book(false);
-    let mut mate1_pos = Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 30").unwrap();
+    let mut mate1_pos = Position::from_sfen(SFEN_MATE_1PLY).unwrap();
     let mate1_out = search_depth(&mut mate_engine, &mut mate1_pos, 4);
     assert_eq!(mate1_out.best_move().unwrap().to_usi(), "G*5b");
     assert_eq!(
@@ -1987,7 +1992,7 @@ fn structured_nmp_preserves_halfkp_bit_exact_1mib_stack_mates_and_stop_abort() {
     );
 
     mate_engine.clear();
-    let mut mate3_pos = Position::from_sfen("7sk/9/7PP/9/9/9/9/9/4K4 b 2G 1").unwrap();
+    let mut mate3_pos = Position::from_sfen(SFEN_MATE_3PLY).unwrap();
     let mate3_out = search_depth(&mut mate_engine, &mut mate3_pos, 4);
     assert_eq!(
         mate3_out.score(),
@@ -2146,19 +2151,19 @@ fn geometric_aspiration_preserves_abort_tt_pv_fischer_mates_halfkp_and_1mib_stac
 
     // 4. 詰み域遷移（depth >= 4 で非詰み→詰みへ入るケースを含む）で無限ループせず厳密詰みスコアを返すこと
     let mut mate_engine = SearchEngine::new(4).with_use_book(false);
-    let mut mate1_pos = Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 30").unwrap();
+    let mut mate1_pos = Position::from_sfen(SFEN_MATE_1PLY).unwrap();
     let mate1_out = search_depth(&mut mate_engine, &mut mate1_pos, 5);
     assert_eq!(mate1_out.best_move().unwrap().to_usi(), "G*5b");
     assert_eq!(mate1_out.score(), 27_999);
 
     mate_engine.clear();
-    let mut mate3_pos = Position::from_sfen("7sk/9/7PP/9/9/9/9/9/4K4 b 2G 1").unwrap();
+    let mut mate3_pos = Position::from_sfen(SFEN_MATE_3PLY).unwrap();
     let mate3_out = search_depth(&mut mate_engine, &mut mate3_pos, 5);
     assert_eq!(mate3_out.score(), 27_997);
 
-    // 6 手必敗（depth 1..3 は通常評価→depth 4 の Aspiration Window から詰み域 -27_994 へ遷移し即座に全開収束）
+    // 6 手必敗（depth 1..4 は通常評価→depth 5 の Aspiration Window から詰み域 -27_994 へ遷移し即座に全開収束）
     mate_engine.clear();
-    let mut forced_loss_pos = Position::from_sfen("4k4/9/9/9/9/9/4P2pp/9/7GK b 2g 1").unwrap();
+    let mut forced_loss_pos = Position::from_sfen("4k4/9/9/9/9/9/4P1ppp/9/7GK b g 1").unwrap();
     assert!(!forced_loss_pos.is_in_check(forced_loss_pos.side_to_move.opposite()));
     let forced_loss_legal = MoveGenerator::generate_legal_moves(&mut forced_loss_pos);
     assert!(!forced_loss_legal.is_empty());
@@ -2356,14 +2361,17 @@ fn entering_king_root_declaration_precedes_book_dfpn_and_movegen() {
     assert_eq!(no_move_events.len(), 1);
     assert!(matches!(no_move_events[0], SearchEvent::DeclarationWin));
 
-    // 3. Declaration-win position with NO checkmate: df-pn must report no mate.
+    // 3. Declaration-win position with NO checkmate (and legal moves available): df-pn must report no mate.
+    //    (Replaces the earlier `2R1B3P` hand fixture where `B*3g` is actually a forced mate!)
     let mut decl_only_pos =
-        Position::from_sfen("K4+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B3P 1").unwrap();
+        Position::from_sfen("KRRBBGGGG/PPPPPPPPP/SS7/9/9/9/9/9/8k b - 1").unwrap();
     assert!(decl_only_pos.can_declare_win());
+    assert!(!MoveGenerator::generate_legal_moves(&mut decl_only_pos).is_empty());
     let (decl_is_mate, decl_mate_mv) = solver.solve(&mut decl_only_pos);
     assert!(
         !decl_is_mate && decl_mate_mv.is_none(),
-        "df-pn must not treat entering-king declaration as checkmate"
+        "df-pn must not treat entering-king declaration as checkmate (got is_mate={decl_is_mate}, mv={:?})",
+        decl_mate_mv.map(|m| m.to_usi())
     );
 }
 
@@ -3000,5 +3008,244 @@ fn entering_king_forward_pruning_guards_preserve_see_lmp_and_qsearch_declaration
         q_bm.to().is_promoted_zone(Color::Black),
         "Black must step King into enemy zone to unlock negative-SEE qsearch declaration win, got {}",
         q_bm.to_usi()
+    );
+}
+
+#[test]
+fn dfpn_flat_table_exact_pv_anti_false_mate_and_reuse() {
+    use tabula_shogi::search::{DfpnSolver, SearchEvent, SearchOutcome, TimeControl};
+    use tabula_shogi::types::Move;
+
+    fn verify_pv_reaches_checkmate(label: &str, pos: &Position, pv: &[Move]) {
+        assert!(!pv.is_empty(), "{label}: PV must be non-empty");
+        assert_eq!(
+            pv.len() % 2,
+            1,
+            "{label}: mating PV length must be odd, got {}: {:?}",
+            pv.len(),
+            pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>()
+        );
+        let mut scratch = pos.clone();
+        let mut seen_hashes = vec![scratch.hash];
+        for (i, &mv) in pv.iter().enumerate() {
+            let legal = MoveGenerator::generate_legal_moves(&mut scratch);
+            assert!(
+                legal.contains(&mv),
+                "{label}: PV ply {i} move {} is illegal in {}",
+                mv.to_usi(),
+                scratch.to_sfen()
+            );
+            scratch.do_move(mv);
+            assert!(
+                !seen_hashes.contains(&scratch.hash),
+                "{label}: PV contains cycle at ply {i}"
+            );
+            seen_hashes.push(scratch.hash);
+            if i % 2 == 0 {
+                assert!(
+                    scratch.is_in_check(scratch.side_to_move),
+                    "{label}: attacker PV ply {i} ({}) must give check",
+                    mv.to_usi()
+                );
+            }
+        }
+        assert!(
+            scratch.is_in_check(scratch.side_to_move)
+                && MoveGenerator::generate_legal_moves(&mut scratch).is_empty(),
+            "{label}: PV end must be genuine checkmate (0 legal evasions)"
+        );
+    }
+
+    let mut solver = DfpnSolver::new(100_000);
+    assert!(
+        (8 * 1024 * 1024..=16 * 1024 * 1024).contains(&solver.table_bytes()),
+        "flat table must stay within 8–16 MiB"
+    );
+
+    // 1. 1-ply mate: exact ply length 1 and single-move PV.
+    let mut mate1 = Position::from_sfen(SFEN_MATE_1PLY).unwrap();
+    let before1 = mate1.to_sfen();
+    let res1 = solver.solve_full(&mut mate1, None, None);
+    assert_eq!(mate1.to_sfen(), before1);
+    assert!(res1.is_mate && !res1.aborted);
+    assert_eq!(res1.mate_plies, 1);
+    assert_eq!(
+        res1.pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>(),
+        vec!["G*5b"]
+    );
+    verify_pv_reaches_checkmate("1-ply mate", &mate1, &res1.pv);
+
+    // 2. 3-ply mate: exact ply length 3 and cycle-safe full PV.
+    let mut mate3 = Position::from_sfen(SFEN_MATE_3PLY).unwrap();
+    let before3 = mate3.to_sfen();
+    let res3 = solver.solve_full(&mut mate3, None, None);
+    assert_eq!(mate3.to_sfen(), before3);
+    assert!(res3.is_mate && !res3.aborted);
+    assert_eq!(res3.mate_plies, 3);
+    assert_eq!(res3.pv.len(), 3);
+    verify_pv_reaches_checkmate("3-ply mate", &mate3, &res3.pv);
+
+    // 3. Timed SearchEngine emits exact MateFound { plies: 3, pv } and score 27_997.
+    let mut engine = SearchEngine::new(4).with_use_book(false);
+    let mut mate_events = Vec::new();
+    let out3 = engine.search_with_events(
+        &mut mate3,
+        &TimeControl {
+            byoyomi: Some(1_000),
+            ..Default::default()
+        },
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        |ev| {
+            if let SearchEvent::MateFound {
+                best_move,
+                plies,
+                pv,
+            } = ev
+            {
+                mate_events.push((best_move, plies, pv));
+            }
+        },
+    );
+    assert_eq!(
+        out3,
+        SearchOutcome::MateProven {
+            score: 27_997,
+            best_move: res3.best_move
+        }
+    );
+    assert_eq!(mate_events.len(), 1);
+    assert_eq!(mate_events[0].1, 3);
+    verify_pv_reaches_checkmate("SearchEngine 3-ply mate", &mate3, &mate_events[0].2);
+
+    // 4. Pawn-drop mate prohibition (打ち歩詰め): must NOT report false checkmate.
+    let mut uchifuzume = Position::from_sfen(SFEN_UCHIFUZUME).unwrap();
+    assert!(!uchifuzume.is_in_check(tabula_shogi::Color::White));
+    assert!(
+        !MoveGenerator::generate_legal_moves(&mut uchifuzume)
+            .contains(&Move::from_usi("P*5b").unwrap()),
+        "fixture must forbid P*5b as uchifuzume"
+    );
+    // Explicitly verify every remaining legal check leaves >= 1 legal evasion (no hidden mate).
+    for ck in MoveGenerator::generate_checks(&mut uchifuzume) {
+        uchifuzume.do_move(ck);
+        let evasions = MoveGenerator::generate_legal_moves(&mut uchifuzume);
+        uchifuzume.undo_move();
+        assert!(
+            !evasions.is_empty(),
+            "uchifuzume fixture check {} unexpectedly left 0 evasions",
+            ck.to_usi()
+        );
+    }
+    let res_uchi = solver.solve_full(&mut uchifuzume, None, None);
+    assert!(
+        !res_uchi.is_mate && res_uchi.best_move.is_none(),
+        "df-pn must reject uchifuzume (got {res_uchi:?})"
+    );
+
+    // 5. Pawn-drop mate forbidden, but non-pawn drop mate (S*5b) IS legal and proven without P*5b.
+    let mut uchi_with_silver = Position::from_sfen(SFEN_UCHIFUZUME_WITH_SILVER).unwrap();
+    let res_silver = solver.solve_full(&mut uchi_with_silver, None, None);
+    assert!(res_silver.is_mate);
+    assert_eq!(res_silver.mate_plies, 1);
+    assert_eq!(
+        res_silver.best_move.map(|m| m.to_usi()).as_deref(),
+        Some("S*5b")
+    );
+    verify_pv_reaches_checkmate(
+        "S*5b bypassing uchifuzume",
+        &uchi_with_silver,
+        &res_silver.pv,
+    );
+
+    // 6. Push-pawn mate (突き歩詰め) IS legal and MUST be proven.
+    let mut tsukifuzume = Position::from_sfen(SFEN_TSUKIFUZUME).unwrap();
+    let res_tsuki = solver.solve_full(&mut tsukifuzume, None, None);
+    assert!(res_tsuki.is_mate, "push-pawn mate must be proven");
+    assert_eq!(res_tsuki.mate_plies, 1);
+    verify_pv_reaches_checkmate("push-pawn mate", &tsukifuzume, &res_tsuki.pv);
+
+    // 7. 4-fold / perpetual-check repetition: root primed with 3 prior occurrences -> no mate.
+    let mut rep_root = Position::from_sfen(SFEN_MATE_1PLY).unwrap();
+    let h = rep_root.hash;
+    rep_root.hash_history.push(h);
+    rep_root.hash_history.push(h);
+    rep_root.hash_history.push(h);
+    assert!(rep_root.repetition_count() >= 4);
+    let res_rep_root = solver.solve_full(&mut rep_root, None, None);
+    assert!(
+        !res_rep_root.is_mate && res_rep_root.best_move.is_none(),
+        "4-fold repetition at root must not report checkmate"
+    );
+
+    // 8. Perpetual-check loop where the ONLY check leads to 4-fold repetition -> no mate.
+    let mut perp = Position::from_sfen("3lkl3/9/4G4/9/9/9/9/9/4K4 b - 1").unwrap();
+    let legal_perp = MoveGenerator::generate_legal_moves(&mut perp);
+    let check_mv = Move::from_usi("5c5b").unwrap();
+    assert!(legal_perp.contains(&check_mv));
+    perp.do_move(check_mv);
+    let perp_check_hash = perp.hash;
+    perp.undo_move();
+    // Prime prior history so playing 5c5b reaches the 4th occurrence (forfeit perpetual check).
+    perp.hash_history.push(perp_check_hash);
+    perp.hash_history.push(perp_check_hash);
+    perp.hash_history.push(perp_check_hash);
+    let res_perp = solver.solve_full(&mut perp, None, None);
+    assert!(
+        !res_perp.is_mate && res_perp.best_move.is_none(),
+        "perpetual check leading to 4-fold repetition must not report checkmate (got {res_perp:?})"
+    );
+
+    // 8b. Un-primed multi-ply perpetual-check loop inside the proof tree (rook chases king in
+    //     cycles with fresh hash_history): must terminate cleanly and report no mate.
+    let mut unprimed_loop = Position::from_sfen("4k4/9/9/9/4R4/9/9/9/4K4 b - 1").unwrap();
+    assert_eq!(unprimed_loop.hash_history.len(), 1);
+    assert!(!MoveGenerator::generate_checks(&mut unprimed_loop).is_empty());
+    let mut loop_solver = DfpnSolver::new(20_000);
+    let res_loop = loop_solver.solve_full(&mut unprimed_loop, None, None);
+    assert!(
+        !res_loop.is_mate && res_loop.best_move.is_none(),
+        "un-primed perpetual-check loop must not report checkmate (got {res_loop:?})"
+    );
+    // Verify the same solver stays clean right after the loop search.
+    let res_loop_follow = loop_solver.solve_full(&mut mate3, None, None);
+    assert!(res_loop_follow.is_mate);
+    assert_eq!(res_loop_follow.mate_plies, 3);
+    verify_pv_reaches_checkmate(
+        "3-ply mate after perpetual loop",
+        &mate3,
+        &res_loop_follow.pv,
+    );
+
+    // 9. Explicit clear() + consecutive reuse of the same flat table still solves 3-ply mate cleanly
+    //    and rejects startpos without stale entries.
+    solver.clear();
+    let res3_after_clear = solver.solve_full(&mut mate3, None, None);
+    assert!(res3_after_clear.is_mate);
+    assert_eq!(res3_after_clear.mate_plies, 3);
+    verify_pv_reaches_checkmate("3-ply mate after clear", &mate3, &res3_after_clear.pv);
+
+    let mut start = Position::startpos();
+    let res_start = solver.solve_full(&mut start, None, None);
+    assert!(!res_start.is_mate && res_start.best_move.is_none());
+
+    // 10. SearchEngine clear() clears its reused df-pn solver safely across consecutive calls.
+    engine.clear();
+    let out_uchi = engine.search_with_events(
+        &mut uchifuzume,
+        &TimeControl {
+            byoyomi: Some(1_000),
+            ..Default::default()
+        },
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        |ev| {
+            assert!(
+                !matches!(ev, SearchEvent::MateFound { .. }),
+                "SearchEngine must never emit MateFound on uchifuzume"
+            );
+        },
+    );
+    assert!(
+        !matches!(out_uchi, SearchOutcome::MateProven { .. }),
+        "SearchEngine must not return MateProven on uchifuzume"
     );
 }

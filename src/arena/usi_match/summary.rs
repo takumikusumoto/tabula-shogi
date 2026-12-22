@@ -92,7 +92,7 @@ pub fn format_summary(config: &UsiMatchConfig, summary: &UsiMatchSummary) -> Str
         let lower_str = format_opt_signed_f64(s.lower_bound);
         let upper_str = format_opt_signed_f64(s.upper_bound);
         format!(
-            "status={} accepted={} LLR={} bounds=[{}, {}] (elo0={:.1}, elo1={:.1}, alpha={}, beta={}, min-games={}, evaluated={})",
+            "status={} accepted={} LLR={} bounds=[{}, {}] (elo0={:.1}, elo1={:.1}, alpha={}, beta={}, min-games={}, evaluated={}, model={}, pairs={})",
             s.status_str(),
             s.accepted,
             llr_str,
@@ -103,7 +103,9 @@ pub fn format_summary(config: &UsiMatchConfig, summary: &UsiMatchSummary) -> Str
             s.alpha,
             s.beta,
             s.min_games,
-            s.evaluated_games
+            s.evaluated_games,
+            s.mode.as_str(),
+            s.evaluated_pairs
         )
     } else {
         format!(
@@ -112,13 +114,18 @@ pub fn format_summary(config: &UsiMatchConfig, summary: &UsiMatchSummary) -> Str
         )
     };
 
+    let opening_desc = match config.openings_file {
+        Some(ref path) => format!("file={path}"),
+        None => format!("{} plies", config.opening_plies),
+    };
+
     format!(
         "=== TabulaShogi USI Match Summary ===\n\
          Baseline Engine : {} [eval: {}]\n\
          Test Engine     : {} [eval: {}]\n\
          Search Control  : {} (overhead={}ms, watchdog={}s)\n\
          Engine Options  : Threads={} USI_Hash={}MiB OwnBook={} Concurrency={}\n\
-         Opening / Seed  : {} plies / seed={} / max-plies={} / max-pairs={}\n\
+         Opening / Seed  : {} / seed={} / max-plies={} / max-pairs={}\n\
          Pairs / Games   : {} pairs ({} games){}\n\
          Test Engine W/L/D: {} / {} / {} (WinRate: {:.2}%, Est. Elo: {:+.1})\n\
          Pair Breakdown  : WW={} WD={} WL+DD={} (WL={}, DD={}) LD={} LL={}\n\
@@ -136,7 +143,7 @@ pub fn format_summary(config: &UsiMatchConfig, summary: &UsiMatchSummary) -> Str
         config.hash_mb,
         config.own_book,
         config.concurrency,
-        config.opening_plies,
+        opening_desc,
         config.seed,
         config.max_plies,
         config.max_pairs,
@@ -309,6 +316,12 @@ pub fn serialize_summary_json(config: &UsiMatchConfig, summary: &UsiMatchSummary
     let _ = writeln!(out, "    \"own_book\": {},", config.own_book);
     let _ = writeln!(out, "    \"concurrency\": {},", config.concurrency);
     let _ = writeln!(out, "    \"opening_plies\": {},", config.opening_plies);
+    out.push_str("    \"openings_file\": ");
+    match config.openings_file {
+        Some(ref path) => push_json_string(&mut out, path),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\n");
     let _ = writeln!(out, "    \"seed\": {},", config.seed);
     let _ = writeln!(out, "    \"max_plies\": {},", config.max_plies);
     let _ = writeln!(out, "    \"max_pairs\": {},", config.max_pairs);
@@ -382,6 +395,9 @@ pub fn serialize_summary_json(config: &UsiMatchConfig, summary: &UsiMatchSummary
     let s = &summary.sprt;
     out.push_str("  \"sprt\": {\n");
     let _ = writeln!(out, "    \"enabled\": {},", s.enabled);
+    out.push_str("    \"model\": ");
+    push_json_string(&mut out, s.mode.as_str());
+    out.push_str(",\n");
     out.push_str("    \"status\": ");
     push_json_string(&mut out, s.status_str());
     out.push_str(",\n");
@@ -395,6 +411,7 @@ pub fn serialize_summary_json(config: &UsiMatchConfig, summary: &UsiMatchSummary
     push_json_opt_f64(&mut out, s.upper_bound);
     out.push_str(",\n");
     let _ = writeln!(out, "    \"evaluated_games\": {},", s.evaluated_games);
+    let _ = writeln!(out, "    \"evaluated_pairs\": {},", s.evaluated_pairs);
     let _ = writeln!(out, "    \"min_games\": {},", s.min_games);
     let _ = writeln!(out, "    \"accepted\": {},", s.accepted);
     out.push_str("    \"elo0\": ");
@@ -408,7 +425,17 @@ pub fn serialize_summary_json(config: &UsiMatchConfig, summary: &UsiMatchSummary
     out.push_str(",\n");
     out.push_str("    \"beta\": ");
     push_json_f64(&mut out, s.beta);
-    out.push_str("\n  },\n");
+    out.push_str(",\n");
+    let _ = writeln!(
+        out,
+        "    \"pentanomial\": {{\"ll\": {}, \"ld\": {}, \"wl_plus_dd\": {}, \"wd\": {}, \"ww\": {}}}",
+        p.ll,
+        p.ld,
+        p.wl_plus_dd(),
+        p.wd,
+        p.ww
+    );
+    out.push_str("  },\n");
 
     // terminations
     let t = &summary.terminations;

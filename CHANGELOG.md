@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
+> **Note**: 本リリースは `v0.5.0` の学習済み HalfKP 評価モデル（`TABU_HK2`・Gen 147・`tabula-shogi-halfkp-hk2-g147-c4d8e3aa`）をそのまま流用する **エンジン単独の Minor リリース** です（モデルの再学習・再配布なし）。スレッド局所 Finny Tables、専用王手／王手回避生成器、2 層終盤詰み探索（ルート `df-pn` フラット置換表＋動的予算＋正確な詰み手数／PV、静止探索入口 `mate_1ply`）、および対局内ヘルパー永続化・多様化 Lazy SMP により、同一モデル条件の対 `v0.5.0` Holdout 多層認定で **`1T` `+31.2〜+51.7 Elo` / `4T` 並列 STC `+74.7 Elo`**（全 5 ゲート合格・2,450 局・異常終局 0 件）を達成しました。
+>
+> **導入手順（3 ステップ）**:
+> 1. 本リリースの OS 別エンジンアーカイブをダウンロードして展開します（`tabula-shogi.exe` または `tabula-shogi`）。
+> 2. `v0.5.0` リリースで配布済みのモデル ZIP（`tabula-shogi-halfkp-hk2-g147-c4d8e3aa.zip`）をエンジン本体と同じフォルダへ展開します（既存の `models/best_halfkp.bin` がある場合はそのまま引き継げます）。
+> 3. ShogiHome 等の USI GUI へ登録し、起動時 USI 応答に `info string Loaded HalfKP: ... (c4d8e3aa)` が表示されることを確認します（モデル未配置時は従来通り `HCE` で起動します）。
+
+### Added
+
+- **対局内ヘルパー永続化 Lazy SMP・多様化探索・`hashfull` テレメトリ**:
+  - `Threads > 1` 時に `Threads - 1` 個のヘルパー `SearchEngine` を連続 `go` 間で永続化し、History（探索間減衰付き）・Countermove・Finny Table を保持（`usinewgame` / `USI_Hash` / `Eval_Type` / `Threads` 変更時は同期リセット）。
+  - ヘルパーへ Aspiration Window およびスレッド別の深さスキップ多様化を導入し、`go nodes` は決定論維持のため単一スレッド実行を保証。
+  - 世代認識・`O(1)` 固定窓サンプリングによる USI `info ... hashfull <0..=1000>` 出力を追加。
+- **2 層終盤詰み探索（ルート `df-pn` 刷新＋静止探索入口 `mate_1ply`）**:
+  - ルート専用 `df-pn` の置換表を再利用可能な固定容量フラットテーブルへ置き換え、持ち時間・王手近傍条件に応じた動的予算拡張、サイクル保護付き PV 再構成による正確な `info score mate <plies> pv ...` 出力、および打ち歩詰め・千日手・GHI 整合性保護を実装。
+  - 静止探索入口（`qply == 0`・非王手・`stand_pat` 前）にガード付き 1 手詰め検出（`mate_1ply`）を追加し、正確な詰み手数距離スコアを返却。
+- **スレッド局所 Finny Tables と専用王手・王手回避生成器**:
+  - 2 視点 × 81 玉位置の HalfKP アキュムレータ・盤面／持ち駒キャッシュ（Finny Tables）とバッチ差分 SIMD カーネルを導入（`TABU_HK2` ビット完全一致・0 ノード差分を維持）。
+  - 呼び出し側バッファを再利用するゼロアロケーション専用王手回避生成器（`generate_evasions_into`）および専用王手生成器（`generate_checks_into`）を実装し、完全合法手集合との同値検証を完備。
+- **`usi-match` の `--openings-file` 対応と Pentanomial SPRT**:
+  - 外部 SFEN 局面集を Fail-Closed 検証・決定論インデックスで読み込む `--openings-file <PATH>`（`--opening` と排他）を追加。
+  - 先後交代ペア単位の Pentanomial SPRT（`LL` / `LD` / `WL+DD` / `WD` / `WW`）LLR 計算および後方互換なサマリ JSON 出力を追加。
+
+### Changed
+
+- **Holdout 多層 5 ゲート認定結果（対 `v0.5.0`・同一 HalfKP Champion `tabula-shogi-halfkp-hk2-g147-c4d8e3aa`・`OwnBook=false`・Holdout Opening Suite 2,000 局面・Pentanomial SPRT `[0, 15]`・`alpha=beta=0.05`・`min_games=100`・全 2,450 局・異常終局 0 件）**:
+  - **Gate 1 — `1T` STC（`10s+0.1s`・Hash 16 MiB・`concurrency=8`）**: **`+51.7 Elo`**（`258-191-5`, `454` 局 / `227` ペア, 勝率 `57.38%`, `WW/WD/WL+DD/LD/LL = 63/2/130/3/29`, `LLR = +3.00`, H1 採択）
+  - **Gate 2 — `1T` LTC（`60s+0.6s`・Hash 32 MiB・`concurrency=8`）**: **`+37.0 Elo`**（`421-339-12`, `772` 局 / `386` ペア, 勝率 `55.31%`, `WW/WD/WL+DD/LD/LL = 107/9/198/3/69`, `LLR = +2.98`, H1 採択）
+  - **Gate 3 — `1T` 秒読み `3000ms`（Hash 32 MiB・`concurrency=8`）**: **`+31.2 Elo`**（`469-391-10`, `870` 局 / `435` ペア, 勝率 `54.48%`, `WW/WD/WL+DD/LD/LL = 119/5/226/5/80`, `LLR = +3.00`, H1 採択）
+  - **Gate 4 — `4T` 並列 STC（`10s+0.1s`・Hash 64 MiB・`concurrency=2`）**: **`+74.7 Elo`**（`210-135-9`, `354` 局 / `177` ペア, 勝率 `60.59%`, `WW/WD/WL+DD/LD/LL = 65/3/77/6/26`, `LLR = +3.00`, H1 採択）
+  - **Gate 5 — ベンチマーク・Peak RSS 監査（`g147-c4d8e3aa`）**:
+    - Cold `bench --depth 8`（Hash 64 MiB）: **`1,142,024 NPS`**（`v0.5.0` `1,316,821` 比 `0.867x`）・`178,044 nodes`（`v0.5.0` `181,043` 比 Total `0.983x`, 4 局面幾何平均 `0.990x`, 最大局面 `1.000x`, `+20%` 超回帰 0 件）・`0.156s`・Peak RSS **`133.79 MiB`**（< 500 MiB）
+    - Warm `bench --warm`（22 手連続・`depth 5`・Hash 16 MiB）: **`1,055,361 NPS`**（`v0.5.0` `945,120` 比 **`1.117x`**）・`309,181 nodes`（`v0.5.0` `299,618` 比 `1.032x`）・`0.293s`・Peak RSS **`69.70 MiB`**（< 500 MiB）
+    - USI 実行時 Peak RSS（`Hash 64 MiB`）: `Threads=1` **`118.18 MiB`** / `Threads=4` **`119.29 MiB`**（いずれも < 500 MiB）
+
+### Fixed
+
+- `setoption name Eval_Type value HalfKP` 指定時に既存の HalfKP モデルを重複リロードしていた問題を修正。
+
 ## [0.5.0] - 2026-12-19
 
 > **Note**: 本リリースでは、完全 Tabula Rasa（自己対局・自己探索のみ、外部モデル／棋譜／定跡ゼロ）で初代 `v0.4.0` Champion（`g62`・`2285d0da`）起点の 100% HalfKP 自律自己進化（10 回連続 HalfKP→HalfKP SPRT 昇格）を経て多層 5 ゲート認定を完了した **新世代 HalfKP 評価モデル（`TABU_HK2`・Gen 147・`tabula-shogi-halfkp-hk2-g147-c4d8e3aa`）** を OS 非依存の別アセットとして配布します。同一エンジン上での対 `g62`（`2285d0da`）多層 5 ゲート認定では全 5 ゲート通過・異常終局 0 件（**STC `+112.5 Elo` / 固定 `depth 4` `+203.3 Elo` / 固定 `depth 6` `+194.9 Elo` / LTC `+151.0 Elo` / 秒読み 3 秒 `+187.3 Elo`**）、および HCE 絶対アンカー参考値（**STC `+416.6 Elo` / 固定 `depth 4` `+190.8 Elo`**）を達成しました。

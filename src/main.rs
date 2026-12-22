@@ -319,6 +319,22 @@ const BENCH_POSITIONS: [(&str, &str); 4] = [
     ),
 ];
 
+/// 終盤 NPS・探索挙動を測るための 40 駒完全整合・非王手・非詰みの決定論的ベンチマーク局面（`bench --endgame`）
+const BENCH_ENDGAME_POSITIONS: [(&str, &str); 3] = [
+    (
+        "endgame-hand-b",
+        "5gknl/4r2b1/p2ppppsp/6p2/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b GLSNPp 70",
+    ),
+    (
+        "endgame-hand-w",
+        "1n1g1k1nl/4r4/p1pp1p+B1p/4p1s2/1p3P2P/2P1G1P2/PP1S1P3/1B2K2R1/LNS2G2L w GNLSP3p 80",
+    ),
+    (
+        "endgame-tight",
+        "3gkg3/3s1s3/3ppp3/9/9/9/3PPP3/3S1S3/3GKG3 b RB2N2L6Prb2n2l6p 110",
+    ),
+];
+
 fn select_bench_positions(
     position_filter: Option<&str>,
 ) -> Result<Vec<(&'static str, &'static str)>, String> {
@@ -400,6 +416,9 @@ fn run_benchmark(args: &[String]) {
             "        --warm                       Run consecutive-move warm-TT audit (no clear between moves)"
         );
         println!(
+            "        --endgame                    Run fixed 3-position endgame suite with hands (preserves default 4-position contract)"
+        );
+        println!(
             "        --position <NAME>            Run only one built-in position (startpos|midgame-hand|tactical-promo|midgame-white)"
         );
         println!(
@@ -409,9 +428,14 @@ fn run_benchmark(args: &[String]) {
     }
 
     let warm = parser.has_flag("--warm", None);
+    let endgame = parser.has_flag("--endgame", None);
     let verbose = parser.has_flag("--verbose", Some("-v"));
     let has_position_flag = parser.has_flag("--position", None);
     let position_filter = parser.get_string("--position", None);
+    if warm && endgame {
+        eprintln!("Error: --warm and --endgame are mutually exclusive.");
+        std::process::exit(1);
+    }
     if has_position_flag {
         if position_filter
             .as_deref()
@@ -420,13 +444,15 @@ fn run_benchmark(args: &[String]) {
             eprintln!("Error: --position requires a position name.");
             std::process::exit(1);
         }
-        if warm {
-            eprintln!("Error: --position cannot be combined with --warm.");
+        if warm || endgame {
+            eprintln!("Error: --position cannot be combined with --warm or --endgame.");
             std::process::exit(1);
         }
     }
     let selected_positions = if warm {
         Vec::new()
+    } else if endgame {
+        BENCH_ENDGAME_POSITIONS.to_vec()
     } else {
         select_bench_positions(position_filter.as_deref()).unwrap_or_else(|e| {
             eprintln!("Error: {e}");
@@ -507,9 +533,15 @@ fn run_benchmark(args: &[String]) {
         return;
     }
 
-    println!(
-        "=== TabulaShogi Benchmark (Depth {depth}, Eval: {eval_label}, Hash: {hash_mb}MiB, Book: OFF) ==="
-    );
+    if endgame {
+        println!(
+            "=== TabulaShogi Endgame Benchmark (Depth {depth}, Eval: {eval_label}, Hash: {hash_mb}MiB, Book: OFF) ==="
+        );
+    } else {
+        println!(
+            "=== TabulaShogi Benchmark (Depth {depth}, Eval: {eval_label}, Hash: {hash_mb}MiB, Book: OFF) ==="
+        );
+    }
 
     let mut total_nodes: u64 = 0;
     let mut total_search_elapsed = std::time::Duration::ZERO;
@@ -692,8 +724,8 @@ Run 'tabula-shogi <COMMAND> --help' for details on a specific command.
 #[cfg(test)]
 mod tests {
     use super::{
-        BENCH_POSITIONS, WARM_BENCH_MOVES, extract_eval_arg, run_bench_search,
-        select_bench_positions,
+        BENCH_ENDGAME_POSITIONS, BENCH_POSITIONS, WARM_BENCH_MOVES, extract_eval_arg,
+        run_bench_search, select_bench_positions,
     };
     use tabula_shogi::board::Position;
     use tabula_shogi::movegen::MoveGenerator;
@@ -713,6 +745,42 @@ mod tests {
                 pos.to_sfen()
             );
             pos.do_move(mv);
+        }
+    }
+
+    #[test]
+    fn bench_endgame_positions_are_valid_non_check_40_piece_sfens() {
+        for (name, sfen) in BENCH_ENDGAME_POSITIONS {
+            let mut pos = Position::from_sfen(sfen)
+                .unwrap_or_else(|e| panic!("endgame bench '{name}' failed to parse: {e}"));
+            assert!(
+                !pos.is_in_check(pos.side_to_move),
+                "endgame bench '{name}' must not have side to move in check"
+            );
+            assert!(
+                !pos.is_in_check(pos.side_to_move.opposite()),
+                "endgame bench '{name}' must not have opponent king in check"
+            );
+            let board_pieces = pos.board.iter().filter(|c| c.is_some()).count();
+            let hand_pieces: usize = pos
+                .hand
+                .iter()
+                .flat_map(|h| h.iter())
+                .map(|&n| n as usize)
+                .sum();
+            assert_eq!(
+                board_pieces + hand_pieces,
+                40,
+                "endgame bench '{name}' must preserve exact 40-piece total"
+            );
+            assert!(
+                hand_pieces > 0,
+                "endgame bench '{name}' must have hand pieces"
+            );
+            assert!(
+                !MoveGenerator::generate_legal_moves(&mut pos).is_empty(),
+                "endgame bench '{name}' must have legal moves"
+            );
         }
     }
 

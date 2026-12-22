@@ -62,6 +62,17 @@ impl EvalMode {
         }
     }
 
+    /// Returns `true` when both modes refer to the exact same evaluator instance (`Arc::ptr_eq`
+    /// for neural models, or both `Hce`).
+    pub fn same_identity(&self, other: &Self) -> bool {
+        match (self, other) {
+            (EvalMode::HalfKP(a), EvalMode::HalfKP(b)) => Arc::ptr_eq(a, b),
+            (EvalMode::Nnue(a), EvalMode::Nnue(b)) => Arc::ptr_eq(a, b),
+            (EvalMode::Hce, EvalMode::Hce) => true,
+            _ => false,
+        }
+    }
+
     /// Fail-closed load of a `TABU_HK2` HalfKP Evaluation Model file.
     pub fn load_halfkp(path: &str) -> Result<Self, String> {
         HalfKPEvaluator::load_from_file(path).map(|e| EvalMode::HalfKP(Arc::new(e)))

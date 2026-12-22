@@ -712,6 +712,38 @@ impl Position {
         self.hash ^= keys.side_to_move;
         self.ply -= 1;
     }
+
+    /// Parses an SFEN test fixture and asserts that the non-moving side's king is not already in check.
+    #[cfg(test)]
+    pub fn parse_legal_sfen(sfen: &str) -> Self {
+        let pos =
+            Self::from_sfen(sfen).unwrap_or_else(|e| panic!("invalid SFEN fixture '{sfen}': {e}"));
+        assert!(
+            !pos.is_in_check(pos.side_to_move.opposite()),
+            "SFEN fixture must be legally reachable (non-moving king not in check): {sfen}"
+        );
+        pos
+    }
+}
+
+#[cfg(test)]
+mod parse_legal_sfen_tests {
+    use super::*;
+
+    #[test]
+    fn parse_legal_sfen_accepts_reachable_position() {
+        let pos = Position::parse_legal_sfen(
+            "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1",
+        );
+        assert_eq!(pos.side_to_move, Color::Black);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-moving king not in check")]
+    fn parse_legal_sfen_rejects_checked_opponent_king() {
+        // Black to move, but Black +P on 6b checks White king on 5a.
+        let _ = Position::parse_legal_sfen("4k4/3+P5/9/9/9/9/9/9/4K4 b - 1");
+    }
 }
 
 #[cfg(all(test, debug_assertions))]

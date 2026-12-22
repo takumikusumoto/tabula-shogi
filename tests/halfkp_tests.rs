@@ -1089,3 +1089,202 @@ fn test_halfkp_simd_parity_on_trained_random_and_boundary_tabu_hk2_models() {
         expected_crowded
     );
 }
+
+#[test]
+fn test_halfkp_finny_table_bit_exact_parity_across_king_chases_fallbacks_and_eval_switch() {
+    use tabula_shogi::eval::HalfKPAccumulatorStack;
+    use tabula_shogi::types::{Color, Piece, PieceType};
+
+    let mut stack = HalfKPAccumulatorStack::new();
+    // 2 perspectives * 81 king squares * 608 B (512B align(32) acc + 81B board + 14B hand + 1B valid)
+    let finny_bytes = stack.finny_heap_bytes();
+    assert!(
+        (2 * 81 * 512..=110 * 1024).contains(&finny_bytes),
+        "unexpected Finny Table heap footprint: {finny_bytes} B"
+    );
+    assert!(
+        stack.heap_bytes() >= finny_bytes,
+        "HalfKPAccumulatorStack::heap_bytes must include Finny Table bytes"
+    );
+
+    // Build an extreme boundary TABU_HK2 evaluator (±32767 / i16::MIN)
+    let mut eval_a = HalfKPEvaluator::new();
+    for (i, b) in eval_a.feature_biases.iter_mut().enumerate() {
+        *b = match i % 4 {
+            0 => i16::MAX,
+            1 => -i16::MAX,
+            2 => i16::MIN,
+            _ => 0,
+        };
+    }
+    for (i, w) in eval_a.output_weights.iter_mut().enumerate() {
+        *w = match i % 3 {
+            0 => i16::MAX,
+            1 => -i16::MAX,
+            _ => i16::MIN,
+        };
+    }
+    // Give non-zero extreme weights across all 128 lanes on sampled feature rows
+    let mut pos = fixture_king_chase_pos();
+    for row_idx in (0..eval_a.feature_weights.len()).step_by(7) {
+        for (lane, w) in eval_a.feature_weights[row_idx].iter_mut().enumerate() {
+            *w = match (row_idx + lane) % 3 {
+                0 => i16::MAX,
+                1 => -i16::MAX,
+                _ => i16::MIN,
+            };
+        }
+    }
+
+    let is_king_move = |p: &Position, m: Move| {
+        !m.is_drop()
+            && m.from()
+                .and_then(|f| p.board[f.index()])
+                .is_some_and(|pc| pc.piece_type == PieceType::King)
+    };
+
+    let assert_exact =
+        |eval: &HalfKPEvaluator, st: &mut HalfKPAccumulatorStack, p: &Position, ply: usize| {
+            let acc = st
+                .ensure_computed(eval, p, ply)
+                .expect("initialized stack must compute");
+            let full = eval.compute_accumulators_full(p);
+            assert_eq!(
+                acc.accumulation,
+                full.accumulation,
+                "Finny-backed accumulator diverged at ply {ply} (sfen={})",
+                p.to_sfen()
+            );
+            assert_eq!(
+                eval.evaluate_with_accumulator(p, acc),
+                eval.evaluate(p),
+                "Finny-backed eval diverged at ply {ply} (sfen={})",
+                p.to_sfen()
+            );
+        };
+
+    // 1. Multi-king-move sequence with captures, drops, promotions, null moves, and king returns
+    stack.init_root(&eval_a, &pos);
+    assert_exact(&eval_a, &mut stack, &pos, 0);
+
+    let mut saw_king_move = false;
+    let mut saw_king_return = false;
+    let mut saw_null_move = false;
+    let mut saw_capture = false;
+    let mut saw_drop = false;
+    let mut saw_promote = false;
+    let mut visited_king_sqs: Vec<tabula_shogi::types::Square> = Vec::new();
+    let mut rng = SimpleRng::new(0xF1AA_C0DE_BEEF_9999);
+    let mut depth_stack: Vec<Move> = Vec::new();
+    let target_plies = 18usize;
+    for ply in 1..=target_plies {
+        if ply > 1 && ply % 5 == 0 && !pos.is_in_check(pos.side_to_move) {
+            pos.do_null_move();
+            stack.push_null_move(ply);
+            assert_exact(&eval_a, &mut stack, &pos, ply);
+            saw_null_move = true;
+            pos.undo_null_move();
+        }
+
+        let legals = MoveGenerator::generate_legal_moves(&mut pos);
+        if legals.is_empty() {
+            break;
+        }
+        // Deterministically hit every move class while prioritizing king returns onto cached squares
+        let mv = if !saw_king_move {
+            legals.iter().copied().find(|&m| is_king_move(&pos, m))
+        } else if !saw_capture {
+            legals
+                .iter()
+                .copied()
+                .find(|&m| !m.is_drop() && pos.board[m.to().index()].is_some())
+        } else if !saw_drop {
+            legals.iter().copied().find(|m| m.is_drop())
+        } else if !saw_promote {
+            legals.iter().copied().find(|m| m.is_promote())
+        } else {
+            legals
+                .iter()
+                .copied()
+                .find(|&m| is_king_move(&pos, m) && visited_king_sqs.contains(&m.to()))
+                .or_else(|| legals.iter().copied().find(|&m| is_king_move(&pos, m)))
+        }
+        .unwrap_or_else(|| legals[(rng.next_u64() as usize) % legals.len()]);
+
+        assert!(legals.contains(&mv));
+        if is_king_move(&pos, mv) {
+            saw_king_move = true;
+            if visited_king_sqs.contains(&mv.to()) {
+                saw_king_return = true;
+            }
+            visited_king_sqs.push(mv.to());
+        }
+        if !mv.is_drop() && pos.board[mv.to().index()].is_some() {
+            saw_capture = true;
+        }
+        if mv.is_drop() {
+            saw_drop = true;
+        }
+        if mv.is_promote() {
+            saw_promote = true;
+        }
+        pos.do_move(mv);
+        stack.push_move(&pos, mv, ply);
+        depth_stack.push(mv);
+        assert_exact(&eval_a, &mut stack, &pos, ply);
+    }
+    for _ in depth_stack {
+        pos.undo_move();
+    }
+    assert!(
+        saw_king_move && saw_king_return && saw_null_move && saw_capture && saw_drop && saw_promote,
+        "expected sequence to cover all move classes (king={saw_king_move}, return={saw_king_return}, null={saw_null_move}, cap={saw_capture}, drop={saw_drop}, promo={saw_promote})"
+    );
+
+    // 2. Same king square with completely different board/hand (exercises delta_count > active_count fallback)
+    let sparse_a = Position::from_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1").unwrap();
+    let sparse_b = Position::from_sfen("4k4/9/9/9/9/9/9/9/4K4 b 18P4L4N4S4G2B2R 1").unwrap();
+    let sparse_c = Position::from_sfen("4k4/9/9/9/9/9/9/9/4K4 w 18p4l4n4s4g2b2r 1").unwrap();
+    stack.init_root(&eval_a, &sparse_a);
+    assert_exact(&eval_a, &mut stack, &sparse_a, 0);
+    // Reuse Finny cache across drastically different boards sharing identical king squares
+    stack.init_root(&eval_a, &sparse_b);
+    assert_exact(&eval_a, &mut stack, &sparse_b, 0);
+    stack.init_root(&eval_a, &sparse_c);
+    assert_exact(&eval_a, &mut stack, &sparse_c, 0);
+    stack.init_root(&eval_a, &sparse_a);
+    assert_exact(&eval_a, &mut stack, &sparse_a, 0);
+
+    // 3. Crowded malformed >64-feature / >18-hand clamping parity against Finny-populated entry
+    let mut crowded = Position::from_sfen("4k4/9/9/9/9/9/9/9/4K4 b - 1").unwrap();
+    for sq_idx in 0..81 {
+        if crowded.board[sq_idx].is_none() {
+            crowded.board[sq_idx] = Some(Piece::new(PieceType::Pawn, Color::Black));
+        }
+    }
+    for side in 0..2 {
+        for h_idx in 0..7 {
+            crowded.hand[side][h_idx] = 25;
+        }
+    }
+    stack.init_root(&eval_a, &crowded);
+    assert_exact(&eval_a, &mut stack, &crowded, 0);
+
+    // 4. Switching evaluators on the same stack (without explicit clear) must reset cached Finny entries
+    let mut eval_b = HalfKPEvaluator::new();
+    eval_b.feature_biases = [123i16; tabula_shogi::eval::HALFKP_HIDDEN_SIZE];
+    eval_b.output_bias = 42_000_000;
+    stack.init_root(&eval_b, &sparse_a);
+    assert_exact(&eval_b, &mut stack, &sparse_a, 0);
+    assert_ne!(eval_a.evaluate(&sparse_a), eval_b.evaluate(&sparse_a));
+
+    // 5. clear() resets both accumulator stack and Finny Table
+    stack.clear();
+    assert!(stack.ensure_computed(&eval_b, &sparse_a, 0).is_none());
+    stack.init_root(&eval_b, &fixture_king_chase_pos());
+    assert_exact(&eval_b, &mut stack, &fixture_king_chase_pos(), 0);
+}
+
+fn fixture_king_chase_pos() -> Position {
+    Position::from_sfen("4k4/9/4P4/9/4r4/9/4G4/4K4/9 b Gp 1").unwrap()
+}

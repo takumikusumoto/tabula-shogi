@@ -128,6 +128,7 @@ pub struct SearchInfo {
     pub elapsed_ms: u64,
     pub nodes: u64,
     pub nps: u64,
+    pub hashfull: u32,
     pub pv: Vec<Move>,
 }
 
@@ -153,7 +154,11 @@ pub enum SearchEvent {
     DeclarationWin,
     BookMove(Move),
     IllegalBookMove(Move),
-    MateFound(Move),
+    MateFound {
+        best_move: Move,
+        plies: u32,
+        pv: Vec<Move>,
+    },
     Iteration(SearchInfo),
 }
 
@@ -167,6 +172,13 @@ pub(super) struct SearchContext<'a> {
 struct DfpnPrecheck {
     max_nodes: u32,
     require_near_king_guard: bool,
+    allow_dynamic_budget: bool,
+}
+
+#[derive(Clone, Copy)]
+struct KingDanger {
+    any_near: bool,
+    strong: bool,
 }
 
 struct RootSearchSpec {
@@ -180,6 +192,34 @@ struct RootSearchSpec {
     stop_on_single_move: bool,
     emit_pv: bool,
     advance_tt_generation: bool,
+    depth_skip_thread_id: usize,
+}
+
+/// Deterministic Lazy SMP depth-skip diversification table `(period, phase)`.
+/// Helpers skip depths strictly between `start_depth` and `max_depth` when `depth % period == phase`.
+const HELPER_SKIP_TABLE: [(u8, u8); 6] = [
+    (2, 1), // thread 1: start 2 -> 2, 4, 6, 8, ...
+    (2, 0), // thread 2: start 1 -> 1, 3, 5, 7, ...
+    (3, 1), // thread 3: start 2 -> 2, 3, 5, 6, 8, 9, ...
+    (3, 2), // thread 4: start 1 -> 1, 3, 4, 6, 7, 9, ...
+    (4, 1), // thread 5: start 2 -> 2, 3, 4, 6, 7, 8, ...
+    (4, 2), // thread 6: start 1 -> 1, 3, 4, 5, 7, 8, ...
+];
+
+/// Returns `true` when helper `thread_id` should skip `depth` to diversify shared TT coverage.
+/// Main thread (`thread_id == 0`), `start_depth`, and `max_depth` are never skipped.
+#[inline]
+pub(crate) fn helper_skips_depth(
+    thread_id: usize,
+    depth: u8,
+    start_depth: u8,
+    max_depth: u8,
+) -> bool {
+    if thread_id == 0 || depth <= start_depth || depth >= max_depth {
+        return false;
+    }
+    let (period, phase) = HELPER_SKIP_TABLE[(thread_id - 1) % HELPER_SKIP_TABLE.len()];
+    depth % period == phase
 }
 
 /// 失敗静手バッファ用の 2B パックドキー（上位: `from_or_drop` `0..88`、下位 7bit: `to_sq` `0..81`）
@@ -207,7 +247,7 @@ pub struct SearchEngine {
     killer_moves: [[Option<Move>; 2]; 64],
     counter_moves: CounterMoveTable,
     pub(super) history: HistoryTable,
-    pub eval_mode: crate::eval::EvalMode,
+    eval_mode: crate::eval::EvalMode,
     pub max_nodes: Option<u64>,
     pub use_book: bool,
     halfkp_acc_stack: crate::eval::HalfKPAccumulatorStack,
@@ -215,6 +255,8 @@ pub struct SearchEngine {
     /// ply 別の試行済み静手バッファ（再帰スタック外、2B パックドキー × 64 手 × 64 ply = 8 KiB）
     ply_tried_quiets: Box<[[PackedQuietKey; 64]; 64]>,
     null_move_history_len: Option<usize>,
+    /// Lazy-allocated root-only df-pn solver (reused across moves; stays `None` on helper threads).
+    dfpn_solver: Option<Box<super::dfpn::DfpnSolver>>,
 }
 
 const _: () = assert!(
@@ -246,14 +288,42 @@ impl SearchEngine {
             ply_move_scratch: (0..66).map(|_| PlyMoveScratch::default()).collect(),
             ply_tried_quiets: Box::new([[PackedQuietKey::EMPTY; 64]; 64]),
             null_move_history_len: None,
+            dfpn_solver: None,
         };
         engine.reset_heuristics();
         engine
     }
 
+    /// Takes ownership of the lazily allocated root df-pn solver (if present) so `UsiHandler` can
+    /// share a single bounded flat table between `go` and `go mate`.
+    pub fn take_dfpn_solver(&mut self) -> Option<Box<super::dfpn::DfpnSolver>> {
+        self.dfpn_solver.take()
+    }
+
+    /// Installs a reusable root df-pn solver on this `SearchEngine`.
+    pub fn set_dfpn_solver(&mut self, solver: Box<super::dfpn::DfpnSolver>) {
+        self.dfpn_solver = Some(solver);
+    }
+
     pub fn with_eval_mode(mut self, eval_mode: crate::eval::EvalMode) -> Self {
-        self.eval_mode = eval_mode;
+        self.set_eval_mode(eval_mode);
         self
+    }
+
+    /// Returns the active evaluation mode.
+    #[inline]
+    pub fn eval_mode(&self) -> &crate::eval::EvalMode {
+        &self.eval_mode
+    }
+
+    /// Switches the active evaluation mode, clearing the HalfKP accumulator stack and Finny Table
+    /// whenever the evaluator identity changes (preserving them across identical `Arc` instances).
+    pub fn set_eval_mode(&mut self, eval_mode: crate::eval::EvalMode) {
+        let same_eval = self.eval_mode.same_identity(&eval_mode);
+        self.eval_mode = eval_mode;
+        if !same_eval {
+            self.halfkp_acc_stack.clear();
+        }
     }
 
     pub fn with_use_book(mut self, use_book: bool) -> Self {
@@ -534,10 +604,19 @@ impl SearchEngine {
         }
     }
 
-    pub fn clear(&mut self) {
-        self.tt.clear();
+    /// Clears thread-local heuristics, accumulator/Finny caches, and optional df-pn solver
+    /// without redundantly zeroing the shared transposition table.
+    pub fn clear_local_state(&mut self) {
         self.reset_heuristics();
         self.halfkp_acc_stack.clear();
+        if let Some(solver) = self.dfpn_solver.as_mut() {
+            solver.clear();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.tt.clear();
+        self.clear_local_state();
     }
 
     /// 自己対局・再評価用の固定深さ詳細探索 (結果種別 SearchOutcome を直接返却)
@@ -566,13 +645,15 @@ impl SearchEngine {
             dfpn_precheck: Some(DfpnPrecheck {
                 max_nodes: 5_000,
                 require_near_king_guard: true,
+                allow_dynamic_budget: false,
             }),
             stop_on_mate: true,
             stop_on_single_move: false,
             emit_pv: false,
             advance_tt_generation: true,
+            depth_skip_thread_id: 0,
         };
-        self.run_root_search(pos, &spec, &ctx, |_| {})
+        self.run_root_search(pos, &spec, &ctx, None, |_| {})
     }
 
     /// 自己対局用の固定ノード数反復深化探索（結果種別 SearchOutcome を直接返却）
@@ -605,8 +686,9 @@ impl SearchEngine {
             stop_on_single_move: true,
             emit_pv: false,
             advance_tt_generation: true,
+            depth_skip_thread_id: 0,
         };
-        self.run_root_search(pos, &spec, &ctx, |_| {})
+        self.run_root_search(pos, &spec, &ctx, None, |_| {})
     }
 
     /// 自己対局用の固定深さ探索 (最善手と探索スコアを返却)
@@ -628,16 +710,17 @@ impl SearchEngine {
         rng_seed: u64,
     ) -> (Option<Move>, i32) {
         // 1. 詰み探索 (df-pn Solver) の即時判定（玉周辺ガード付きで序盤の無駄探索を防止）
-        if let Some(mv) = Self::probe_dfpn_mate(
+        if let Some(res) = self.probe_dfpn_mate(
             pos,
             DfpnPrecheck {
                 max_nodes: 20_000,
                 require_near_king_guard: true,
+                allow_dynamic_budget: false,
             },
             None,
             None,
         ) {
-            return (Some(mv), MATE_SCORE - 1);
+            return (res.best_move, Self::dfpn_mate_score(res.mate_plies));
         }
 
         let mut legal_moves = MoveGenerator::generate_legal_moves(pos);
@@ -749,8 +832,9 @@ impl SearchEngine {
             None
         } else {
             Some(DfpnPrecheck {
-                max_nodes: 50_000,
+                max_nodes: super::time_mgr::DFPN_BASE_MAX_NODES,
                 require_near_king_guard: false,
+                allow_dynamic_budget: true,
             })
         };
         RootSearchSpec {
@@ -764,6 +848,7 @@ impl SearchEngine {
             stop_on_single_move: false,
             emit_pv,
             advance_tt_generation: true,
+            depth_skip_thread_id: 0,
         }
     }
 
@@ -775,6 +860,20 @@ impl SearchEngine {
         stop_flag: Arc<AtomicBool>,
         on_event: impl FnMut(SearchEvent),
     ) -> SearchOutcome {
+        self.search_with_events_and_helpers(pos, tc, stop_flag, &mut [], on_event)
+    }
+
+    /// Timed iterative-deepening search that spawns persistent Lazy SMP helper engines strictly
+    /// after advancing the shared TT generation (and skips helpers on `go nodes`, book moves,
+    /// declaration wins, immediate df-pn mates, or positions with no legal moves).
+    pub fn search_with_events_and_helpers(
+        &mut self,
+        pos: &mut Position,
+        tc: &TimeControl,
+        stop_flag: Arc<AtomicBool>,
+        helpers: &mut [SearchEngine],
+        on_event: impl FnMut(SearchEvent),
+    ) -> SearchOutcome {
         let time_mgr = TimeManager::new(tc, pos.side_to_move);
         let ctx = SearchContext {
             time_mgr: &time_mgr,
@@ -782,7 +881,12 @@ impl SearchEngine {
             max_nodes: self.effective_max_nodes(tc),
         };
         let spec = self.timed_search_spec(tc, true);
-        self.run_root_search(pos, &spec, &ctx, on_event)
+        let helper_launch = if tc.nodes.is_none() && !helpers.is_empty() {
+            Some((helpers, tc))
+        } else {
+            None
+        };
+        self.run_root_search(pos, &spec, &ctx, helper_launch, on_event)
     }
 
     /// 時間制御付きの反復深化探索（標準出力や不要な PV 抽出を行わず最善手のみ返却）
@@ -799,11 +903,13 @@ impl SearchEngine {
             max_nodes: self.effective_max_nodes(tc),
         };
         let spec = self.timed_search_spec(tc, false);
-        self.run_root_search(pos, &spec, &ctx, |_| {}).best_move()
+        self.run_root_search(pos, &spec, &ctx, None, |_| {})
+            .best_move()
     }
 
     /// Lazy SMP ヘルパースレッド用探索ルーチン
-    /// メインスレッドとは異なる初期深さで共有置換表を更新する
+    /// メインスレッドとは異なる初期深さ・深さスキップ周期で共有置換表を更新し、
+    /// depth 1 以降は Aspiration Window を有効化する。
     pub fn search_helper(
         &mut self,
         pos: &mut Position,
@@ -822,7 +928,7 @@ impl SearchEngine {
         let spec = RootSearchSpec {
             start_depth,
             max_depth,
-            use_aspiration: false,
+            use_aspiration: true,
             check_time_budget: true,
             check_book: false,
             dfpn_precheck: None,
@@ -830,8 +936,55 @@ impl SearchEngine {
             stop_on_single_move: false,
             emit_pv: false,
             advance_tt_generation: false,
+            depth_skip_thread_id: thread_id,
         };
-        let _ = self.run_root_search(pos, &spec, &ctx, |_| {});
+        let _ = self.run_root_search(pos, &spec, &ctx, None, |_| {});
+    }
+
+    /// Runs `f` alongside scoped helper threads executing `search_helper` with `thread_id = 1..`,
+    /// guaranteeing `stop_flag` is raised on exit or panic before joining all helpers.
+    fn with_scoped_helpers<R>(
+        pos: &mut Position,
+        helper_launch: Option<(&mut [SearchEngine], &TimeControl)>,
+        stop_flag: &Arc<AtomicBool>,
+        f: impl FnOnce(&mut Position) -> R,
+    ) -> R {
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let Some((helpers, tc)) = helper_launch.filter(|(h, _)| !h.is_empty()) else {
+            return f(pos);
+        };
+
+        let mut helper_positions: Vec<Position> = (0..helpers.len()).map(|_| pos.clone()).collect();
+        std::thread::scope(|scope| {
+            let mut helper_handles = Vec::with_capacity(helpers.len());
+            for (idx, (helper, helper_pos)) in helpers
+                .iter_mut()
+                .zip(helper_positions.iter_mut())
+                .enumerate()
+            {
+                let helper_stop = Arc::clone(stop_flag);
+                let thread_id = idx + 1;
+                helper_handles.push(scope.spawn(move || {
+                    helper.search_helper(helper_pos, tc, helper_stop, thread_id);
+                }));
+            }
+
+            let result = {
+                let _stop_guard = StopOnDrop(stop_flag.as_ref());
+                f(pos)
+            };
+
+            for h in helper_handles {
+                let _ = h.join();
+            }
+            result
+        })
     }
 
     /// 全探索エントリポイントで共有される単一のルート反復深化エンジン
@@ -840,6 +993,7 @@ impl SearchEngine {
         pos: &mut Position,
         spec: &RootSearchSpec,
         ctx: &SearchContext,
+        helper_launch: Option<(&mut [SearchEngine], &TimeControl)>,
         mut on_event: impl FnMut(SearchEvent),
     ) -> SearchOutcome {
         // 0. 入玉宣言勝ち（27 点法）を最優先で即時判定（定跡照会・df-pn 事前探索・合法手生成より前）
@@ -866,17 +1020,23 @@ impl SearchEngine {
 
         // 2. df-pn 詰み探索の事前チェック（時間制限・停止フラグを厳守し単独タイムアウトを防止）
         if let Some(precheck) = spec.dfpn_precheck
-            && let Some(mv) = Self::probe_dfpn_mate(
+            && let Some(res) = self.probe_dfpn_mate(
                 pos,
                 precheck,
+                Some(ctx.time_mgr),
                 Some(ctx.stop_flag.as_ref()),
-                ctx.time_mgr.dfpn_deadline(),
             )
+            && let Some(mv) = res.best_move
         {
-            on_event(SearchEvent::MateFound(mv));
+            let mate_score = Self::dfpn_mate_score(res.mate_plies);
+            on_event(SearchEvent::MateFound {
+                best_move: mv,
+                plies: res.mate_plies,
+                pv: res.pv,
+            });
             return SearchOutcome::MateProven {
                 best_move: Some(mv),
-                score: MATE_SCORE - 1,
+                score: mate_score,
             };
         }
 
@@ -899,145 +1059,172 @@ impl SearchEngine {
         } else {
             Some(root_eval)
         };
-        let mut best_move = root_moves[0];
-        let mut best_score = root_eval;
-        let mut completed_depth = 0u8;
-        let mut aborted_mid_iteration = false;
+        let (best_move, best_score, completed_depth, aborted_mid_iteration) =
+            Self::with_scoped_helpers(pos, helper_launch, ctx.stop_flag, |pos| {
+                let mut best_move = root_moves[0];
+                let mut best_score = root_eval;
+                let mut completed_depth = 0u8;
+                let mut aborted_mid_iteration = false;
 
-        'deepening: for depth in spec.start_depth..=spec.max_depth {
-            if spec.check_time_budget && depth > 1 {
-                if ctx.stop_flag.load(Ordering::Relaxed) {
-                    if completed_depth == 0 {
-                        aborted_mid_iteration = true;
+                'deepening: for depth in spec.start_depth..=spec.max_depth {
+                    if helper_skips_depth(
+                        spec.depth_skip_thread_id,
+                        depth,
+                        spec.start_depth,
+                        spec.max_depth,
+                    ) {
+                        continue;
                     }
-                    break;
-                }
-                if !ctx.time_mgr.should_continue_deepening() {
-                    if completed_depth == 0 {
-                        aborted_mid_iteration = true;
-                    }
-                    break;
-                }
-            }
-
-            let mut window = AspirationWindow::for_iteration(
-                spec.use_aspiration && completed_depth > 0,
-                depth,
-                best_score,
-            );
-
-            self.order_root_moves(pos, &mut root_moves);
-
-            let (iter_best_move, iter_score) = loop {
-                let alpha = window.alpha();
-                let beta = window.beta();
-                let mut current_alpha = alpha;
-                let mut loop_best_score = -INF;
-                let mut loop_best_move = None;
-
-                for (move_idx, &mv) in root_moves.iter().enumerate() {
-                    if ctx.stop_flag.load(Ordering::Relaxed) {
-                        aborted_mid_iteration = true;
-                        break 'deepening;
+                    if spec.check_time_budget && depth > 1 {
+                        if ctx.stop_flag.load(Ordering::Relaxed) {
+                            if completed_depth == 0 {
+                                aborted_mid_iteration = true;
+                            }
+                            break;
+                        }
+                        if !ctx.time_mgr.should_continue_deepening() {
+                            if completed_depth == 0 {
+                                aborted_mid_iteration = true;
+                            }
+                            break;
+                        }
                     }
 
-                    let score = self.with_move(pos, mv, 1, |eng, p| {
-                        if move_idx == 0 {
-                            -eng.negamax(p, depth - 1, -beta, -current_alpha, 1, true, ctx)
-                        } else {
-                            let mut s = -eng.negamax(
-                                p,
-                                depth - 1,
-                                -current_alpha - 1,
-                                -current_alpha,
-                                1,
-                                true,
-                                ctx,
-                            );
+                    let mut window = AspirationWindow::for_iteration(
+                        spec.use_aspiration && completed_depth > 0,
+                        depth,
+                        best_score,
+                    );
+
+                    self.order_root_moves(pos, &mut root_moves);
+
+                    let (iter_best_move, iter_score) = loop {
+                        let alpha = window.alpha();
+                        let beta = window.beta();
+                        let mut current_alpha = alpha;
+                        let mut loop_best_score = -INF;
+                        let mut loop_best_move = None;
+
+                        for (move_idx, &mv) in root_moves.iter().enumerate() {
                             if ctx.stop_flag.load(Ordering::Relaxed) {
-                                return 0;
+                                aborted_mid_iteration = true;
+                                break 'deepening;
                             }
-                            if s > current_alpha && s < beta {
-                                s = -eng.negamax(p, depth - 1, -beta, -current_alpha, 1, true, ctx);
+
+                            let score = self.with_move(pos, mv, 1, |eng, p| {
+                                if move_idx == 0 {
+                                    -eng.negamax(p, depth - 1, -beta, -current_alpha, 1, true, ctx)
+                                } else {
+                                    let mut s = -eng.negamax(
+                                        p,
+                                        depth - 1,
+                                        -current_alpha - 1,
+                                        -current_alpha,
+                                        1,
+                                        true,
+                                        ctx,
+                                    );
+                                    if ctx.stop_flag.load(Ordering::Relaxed) {
+                                        return 0;
+                                    }
+                                    if s > current_alpha && s < beta {
+                                        s = -eng.negamax(
+                                            p,
+                                            depth - 1,
+                                            -beta,
+                                            -current_alpha,
+                                            1,
+                                            true,
+                                            ctx,
+                                        );
+                                    }
+                                    s
+                                }
+                            });
+
+                            // 中断した深さの結果は採用せず、ルートTTにも保存しない。
+                            if ctx.stop_flag.load(Ordering::Relaxed) {
+                                aborted_mid_iteration = true;
+                                break 'deepening;
                             }
-                            s
-                        }
-                    });
 
-                    // 中断した深さの結果は採用せず、ルートTTにも保存しない。
-                    if ctx.stop_flag.load(Ordering::Relaxed) {
-                        aborted_mid_iteration = true;
-                        break 'deepening;
+                            if score > loop_best_score {
+                                loop_best_score = score;
+                            }
+                            if score > current_alpha {
+                                current_alpha = score;
+                                loop_best_move = Some(mv);
+                            }
+                            if current_alpha >= beta {
+                                if move_idx > 0 {
+                                    root_moves[..=move_idx].rotate_right(1);
+                                }
+                                break;
+                            }
+                        }
+
+                        if !window.widen_on_fail(loop_best_score) {
+                            break (loop_best_move, loop_best_score);
+                        }
+
+                        if ctx.stop_flag.load(Ordering::Relaxed)
+                            || (spec.check_time_budget && ctx.time_mgr.is_time_up())
+                        {
+                            ctx.stop_flag.store(true, Ordering::Relaxed);
+                            aborted_mid_iteration = true;
+                            break 'deepening;
+                        }
+                    };
+
+                    if let Some(bm) = iter_best_move {
+                        best_move = bm;
+                        best_score = iter_score;
+
+                        self.tt.store(
+                            pos.hash,
+                            depth,
+                            Self::score_to_tt(best_score, 0),
+                            root_static_eval,
+                            NodeType::Exact,
+                            Some(best_move),
+                        );
+                        completed_depth = depth;
+
+                        if spec.emit_pv {
+                            let elapsed_ms = ctx.time_mgr.elapsed_ms().max(1);
+                            let nps = ((self.nodes as u128 * 1000) / elapsed_ms as u128) as u64;
+                            let pv = self.extract_pv(pos, best_move, depth);
+                            on_event(SearchEvent::Iteration(SearchInfo {
+                                depth,
+                                score: best_score,
+                                elapsed_ms,
+                                nodes: self.nodes,
+                                nps,
+                                hashfull: self.tt.hashfull(),
+                                pv,
+                            }));
+                        }
+
+                        if spec.stop_on_mate && best_score.abs() >= MATE_SCORE - 100 {
+                            break;
+                        }
+                    } else {
+                        best_score = iter_score;
+                        completed_depth = depth;
                     }
 
-                    if score > loop_best_score {
-                        loop_best_score = score;
-                    }
-                    if score > current_alpha {
-                        current_alpha = score;
-                        loop_best_move = Some(mv);
-                    }
-                    if current_alpha >= beta {
-                        if move_idx > 0 {
-                            root_moves[..=move_idx].rotate_right(1);
-                        }
+                    if spec.stop_on_single_move && root_moves.len() == 1 {
                         break;
                     }
                 }
 
-                if !window.widen_on_fail(loop_best_score) {
-                    break (loop_best_move, loop_best_score);
-                }
-
-                if ctx.stop_flag.load(Ordering::Relaxed)
-                    || (spec.check_time_budget && ctx.time_mgr.is_time_up())
-                {
-                    ctx.stop_flag.store(true, Ordering::Relaxed);
-                    aborted_mid_iteration = true;
-                    break 'deepening;
-                }
-            };
-
-            if let Some(bm) = iter_best_move {
-                best_move = bm;
-                best_score = iter_score;
-
-                self.tt.store(
-                    pos.hash,
-                    depth,
-                    Self::score_to_tt(best_score, 0),
-                    root_static_eval,
-                    NodeType::Exact,
-                    Some(best_move),
-                );
-                completed_depth = depth;
-
-                if spec.emit_pv {
-                    let elapsed_ms = ctx.time_mgr.elapsed_ms().max(1);
-                    let nps = ((self.nodes as u128 * 1000) / elapsed_ms as u128) as u64;
-                    let pv = self.extract_pv(pos, best_move, depth);
-                    on_event(SearchEvent::Iteration(SearchInfo {
-                        depth,
-                        score: best_score,
-                        elapsed_ms,
-                        nodes: self.nodes,
-                        nps,
-                        pv,
-                    }));
-                }
-
-                if spec.stop_on_mate && best_score.abs() >= MATE_SCORE - 100 {
-                    break;
-                }
-            } else {
-                best_score = iter_score;
-                completed_depth = depth;
-            }
-
-            if spec.stop_on_single_move && root_moves.len() == 1 {
-                break;
-            }
-        }
+                (
+                    best_move,
+                    best_score,
+                    completed_depth,
+                    aborted_mid_iteration,
+                )
+            });
 
         if aborted_mid_iteration {
             SearchOutcome::Aborted {
@@ -1068,48 +1255,89 @@ impl SearchEngine {
         );
     }
 
-    fn probe_dfpn_mate(
-        pos: &mut Position,
-        precheck: DfpnPrecheck,
-        stop_flag: Option<&AtomicBool>,
-        deadline: Option<std::time::Instant>,
-    ) -> Option<Move> {
-        if stop_flag.is_some_and(|flag| flag.load(Ordering::Relaxed))
-            || deadline.is_some_and(|dl| std::time::Instant::now() >= dl)
-        {
-            return None;
-        }
+    #[inline(always)]
+    fn dfpn_mate_score(mate_plies: u32) -> i32 {
+        MATE_SCORE - (mate_plies.min(1000) as i32)
+    }
 
-        if precheck.require_near_king_guard {
-            let us = pos.side_to_move;
-            let opp = us.opposite();
-            let opp_king_sq = pos.king_sq[opp.index()];
-            let near_king_threat = opp_king_sq.is_some_and(|ks| {
-                (0..81).any(|sq_idx| {
-                    if let Some(p) = pos.board[sq_idx]
+    /// Inspects the 5×5 box around the opponent king and current check status in O(25) with zero
+    /// allocations.
+    fn king_danger_info(pos: &Position) -> KingDanger {
+        let us = pos.side_to_move;
+        let opp = us.opposite();
+        let opp_in_check = pos.is_in_check(opp);
+        let mut near_total = 0u8;
+        let mut near_non_pawn = 0u8;
+        if let Some(ks) = pos.king_sq[opp.index()] {
+            for df in -2i8..=2 {
+                for dr in -2i8..=2 {
+                    if let Some(sq) = ks.offset(df, dr)
+                        && let Some(p) = pos.board[sq.index()]
                         && p.color == us
                     {
-                        let sq = crate::types::Square::from_index(sq_idx);
-                        let file_diff = (sq.file() as i8 - ks.file() as i8).abs();
-                        let rank_diff = (sq.rank() as i8 - ks.rank() as i8).abs();
-                        return file_diff <= 2 && rank_diff <= 2;
+                        near_total = near_total.saturating_add(1);
+                        if p.piece_type != crate::types::PieceType::Pawn {
+                            near_non_pawn = near_non_pawn.saturating_add(1);
+                        }
                     }
-                    false
-                })
-            });
-            if !near_king_threat
-                && !pos.is_in_check(opp)
-                && MoveGenerator::generate_checks(pos).is_empty()
-            {
-                return None;
+                }
             }
-        } else if MoveGenerator::generate_checks(pos).is_empty() {
+        }
+        let has_hand_piece = pos.hand[us.index()].iter().any(|&c| c > 0);
+        KingDanger {
+            any_near: opp_in_check || near_total > 0,
+            strong: opp_in_check
+                || near_non_pawn >= 1
+                || near_total >= 2
+                || (near_total >= 1 && has_hand_piece),
+        }
+    }
+
+    fn probe_dfpn_mate(
+        &mut self,
+        pos: &mut Position,
+        precheck: DfpnPrecheck,
+        time_mgr: Option<&TimeManager>,
+        stop_flag: Option<&AtomicBool>,
+    ) -> Option<super::dfpn::DfpnResult> {
+        if stop_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             return None;
         }
 
-        let mut dfpn = super::dfpn::DfpnSolver::new(precheck.max_nodes);
-        let (is_mate, mate_move) = dfpn.solve_with_limit(pos, stop_flag, deadline);
-        if is_mate { mate_move } else { None }
+        let danger = Self::king_danger_info(pos);
+        let (max_nodes, deadline) = if precheck.allow_dynamic_budget
+            && let Some(tm) = time_mgr
+        {
+            let budget = tm.dfpn_budget(danger.strong);
+            (budget.max_nodes, budget.deadline)
+        } else {
+            (
+                precheck.max_nodes,
+                time_mgr.and_then(TimeManager::dfpn_deadline),
+            )
+        };
+
+        if deadline.is_some_and(|dl| std::time::Instant::now() >= dl) {
+            return None;
+        }
+
+        // Fast zero-alloc check existence gate using idle root scratch buffer.
+        MoveGenerator::generate_checks_into(pos, &mut self.ply_move_scratch[0].raw);
+        let has_checks = !self.ply_move_scratch[0].raw.is_empty();
+        if !has_checks || (precheck.require_near_king_guard && !danger.any_near) {
+            return None;
+        }
+
+        let solver = self
+            .dfpn_solver
+            .get_or_insert_with(|| Box::new(super::dfpn::DfpnSolver::new(max_nodes)));
+        solver.set_max_nodes(max_nodes);
+        let res = solver.solve_full(pos, stop_flag, deadline);
+        if res.is_mate && res.best_move.is_some() {
+            Some(res)
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -1566,6 +1794,16 @@ impl SearchEngine {
     pub(crate) fn set_counter_move_entry(&mut self, color: Color, prev_mv: Move, reply: Move) {
         self.record_counter_move(color, prev_mv, reply);
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_computed_halfkp_root(&self) -> bool {
+        self.halfkp_acc_stack.is_computed(0) != [false, false]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_dfpn_solver(&self) -> bool {
+        self.dfpn_solver.is_some()
+    }
 }
 
 #[cfg(test)]
@@ -1734,6 +1972,15 @@ mod tests {
             (heuristic_bytes + ply_scratch_bytes, inner_scratch_bytes)
         };
 
+        let finny_bytes = engine.halfkp_acc_stack.finny_heap_bytes();
+        assert!(
+            finny_bytes == 2 * 81 * 608,
+            "Finny Table heap footprint ({finny_bytes} B) must match 2 × 81 × 608 B"
+        );
+        assert!(
+            engine.dfpn_solver.is_none(),
+            "Fresh/helper SearchEngine must not eagerly allocate the flat df-pn table"
+        );
         let (fresh_total, _) = measure_bytes(&engine);
         assert!(
             fresh_total < MAX_SEARCH_HEURISTIC_BYTES,
@@ -1760,13 +2007,196 @@ mod tests {
             post_search_total < MAX_SEARCH_HEURISTIC_BYTES,
             "Post-search SearchEngine heuristic + scratch tables ({post_search_total} B, inner={post_inner_bytes} B) must stay below 1 MiB"
         );
+        assert!(
+            engine.dfpn_solver.is_none(),
+            "Check-free midgame search must leave dfpn_solver unallocated"
+        );
+
+        // Once root df-pn precheck runs on a position with legal checks, verify the lazily
+        // allocated flat table stays strictly bounded within 8..=16 MiB.
+        let mut mate_pos = Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 30").unwrap();
+        let _ = engine.search_fixed_depth_outcome(&mut mate_pos, 1);
+        let dfpn_bytes = engine
+            .dfpn_solver
+            .as_ref()
+            .expect("df-pn precheck on 1-ply mate must lazily allocate dfpn_solver")
+            .table_bytes();
+        assert!(
+            (8 * 1024 * 1024..=16 * 1024 * 1024).contains(&dfpn_bytes),
+            "Lazily allocated df-pn flat table ({dfpn_bytes} B) must stay within 8..=16 MiB"
+        );
+    }
+
+    #[test]
+    fn halfkp_finny_table_resets_on_eval_switch_and_handles_rejected_pseudo_legal_moves() {
+        let eval_a = Arc::new(HalfKPEvaluator::new());
+        let mut eval_b_raw = HalfKPEvaluator::new();
+        eval_b_raw.feature_biases = [77i16; crate::eval::HALFKP_HIDDEN_SIZE];
+        eval_b_raw.output_bias = 420_000;
+        let eval_b = Arc::new(eval_b_raw);
+
+        let mut pos = Position::from_sfen("4k4/9/4P4/9/4r4/9/4G4/4K4/9 b Gp 1").unwrap();
+        let mut engine = SearchEngine::new(1).with_eval_mode(EvalMode::HalfKP(Arc::clone(&eval_a)));
+        engine.init_root_accumulator(&pos);
+        assert_eq!(engine.evaluate_at_ply(&pos, 0), eval_a.evaluate(&pos));
+
+        // Step to ply 1 with a legal move preserving the 5-file pin, then to ply 2 with a legal
+        // White move, and assert a rejected pseudo-legal move at ply >= 1 leaves eval bit-exact.
+        let pin_preserving_drop = Move::from_usi("G*1i").expect("valid drop");
+        assert!(MoveGenerator::generate_legal_moves(&mut pos).contains(&pin_preserving_drop));
+        engine.with_move(&mut pos, pin_preserving_drop, 1, |eng, p| {
+            assert_eq!(eng.evaluate_at_ply(p, 1), eval_a.evaluate(p));
+            let w_quiet = Move::from_usi("5a4a").expect("valid king move");
+            assert!(MoveGenerator::generate_legal_moves(p).contains(&w_quiet));
+            eng.with_move(p, w_quiet, 2, |eng2, p2| {
+                assert_eq!(eng2.evaluate_at_ply(p2, 2), eval_a.evaluate(p2));
+                let pseudo = MoveGenerator::generate_pseudo_legal_moves(p2);
+                let legals = MoveGenerator::generate_legal_moves(p2);
+                let illegal = pseudo
+                    .into_iter()
+                    .find(|m| !legals.contains(m))
+                    .expect("pinned 5g gold must produce an illegal pseudo-legal move at ply 2");
+                let rejected = eng2.with_pseudo_legal_move(p2, illegal, 3, |_, _| ());
+                assert!(rejected.is_none());
+                assert_eq!(eng2.evaluate_at_ply(p2, 2), eval_a.evaluate(p2));
+            });
+        });
+
+        // Switch via set_eval_mode -> resets Finny Table & accumulator stack
+        engine.set_eval_mode(EvalMode::HalfKP(Arc::clone(&eval_b)));
+        assert_eq!(engine.halfkp_acc_stack.is_computed(0), [false, false]);
+        engine.init_root_accumulator(&pos);
+        assert_eq!(engine.evaluate_at_ply(&pos, 0), eval_b.evaluate(&pos));
+
+        // Same Arc passed to set_eval_mode preserves initialized state
+        engine.set_eval_mode(EvalMode::HalfKP(Arc::clone(&eval_b)));
+        assert_eq!(engine.halfkp_acc_stack.is_computed(0), [true, true]);
+        assert_eq!(engine.eval_mode().label(), "HalfKP");
+
+        // Switching through HCE and back to eval_a resets the accumulator stack and Finny Table
+        engine.set_eval_mode(EvalMode::Hce);
+        assert_eq!(engine.eval_mode().label(), "HCE");
+        assert_eq!(engine.halfkp_acc_stack.is_computed(0), [false, false]);
+        engine.set_eval_mode(EvalMode::HalfKP(Arc::clone(&eval_a)));
+        engine.init_root_accumulator(&pos);
+        assert_eq!(engine.evaluate_at_ply(&pos, 0), eval_a.evaluate(&pos));
+    }
+
+    #[test]
+    fn helper_depth_skip_diversifies_threads_without_skipping_bounds() {
+        // Main thread never skips any depth.
+        for d in 1u8..=12 {
+            assert!(!helper_skips_depth(0, d, 1, 12));
+        }
+
+        let seq = |thread_id: usize, max_depth: u8| -> Vec<u8> {
+            let start = ((thread_id % 2) as u8 + 1).min(max_depth);
+            (start..=max_depth)
+                .filter(|&d| !helper_skips_depth(thread_id, d, start, max_depth))
+                .collect()
+        };
+
+        // Helpers 1..=3 follow distinct iterative-deepening progressions and always include
+        // both start_depth and max_depth.
+        assert_eq!(seq(1, 10), vec![2, 4, 6, 8, 10]);
+        assert_eq!(seq(2, 10), vec![1, 3, 5, 7, 9, 10]);
+        assert_eq!(seq(3, 10), vec![2, 3, 5, 6, 8, 9, 10]);
+        for tid in 1..=8 {
+            assert_eq!(seq(tid, 1), vec![1]);
+            assert_eq!(*seq(tid, 7).last().unwrap(), 7);
+        }
+    }
+
+    #[test]
+    fn search_with_events_and_helpers_advances_gen_before_helpers_and_skips_on_nodes_or_book() {
+        let mut pos = Position::parse_legal_sfen(
+            "lnsg3nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b Pp 35",
+        );
+        let mut main = SearchEngine::new(2).with_use_book(false);
+        let shared_tt = Arc::clone(&main.tt);
+        let mut helpers: Vec<SearchEngine> = (0..3)
+            .map(|_| SearchEngine::with_shared_tt(Arc::clone(&shared_tt)).with_use_book(false))
+            .collect();
+
+        // 1. Timed/depth search runs helpers after incrementing TT generation, emits hashfull, and
+        //    leaves dfpn_solver unallocated on helpers.
+        let mut saw_hashfull = false;
+        let tc_depth = TimeControl {
+            depth: Some(4),
+            ..Default::default()
+        };
+        let out = main.search_with_events_and_helpers(
+            &mut pos,
+            &tc_depth,
+            Arc::new(AtomicBool::new(false)),
+            &mut helpers,
+            |ev| {
+                if let SearchEvent::Iteration(info) = ev {
+                    assert!(info.hashfull <= 1000);
+                    saw_hashfull = true;
+                }
+            },
+        );
+        assert!(matches!(out, SearchOutcome::Completed { depth: 4, .. }));
+        assert!(saw_hashfull);
+        assert_eq!(shared_tt.generation(), 1);
+        for h in &helpers {
+            assert!(
+                !h.has_dfpn_solver(),
+                "helper must never allocate dfpn_solver"
+            );
+        }
+
+        // 2. go nodes keeps helpers completely untouched (no decay, no node multiplication).
+        let sentinel = Move::from_usi("9i9h").unwrap();
+        for h in &mut helpers {
+            h.set_history_entry(Color::Black, sentinel, 600);
+        }
+        let tc_nodes = TimeControl {
+            nodes: Some(25),
+            ..Default::default()
+        };
+        let _ = main.search_with_events_and_helpers(
+            &mut pos,
+            &tc_nodes,
+            Arc::new(AtomicBool::new(false)),
+            &mut helpers,
+            |_| {},
+        );
+        assert!(main.nodes() <= 25);
+        for h in &helpers {
+            assert_eq!(
+                h.history_entry(Color::Black, sentinel),
+                600,
+                "go nodes must not launch or decay helpers"
+            );
+        }
+
+        // 3. Book move skips helpers completely (no decay).
+        let mut start_pos = Position::startpos();
+        main.use_book = true;
+        let book_out = main.search_with_events_and_helpers(
+            &mut start_pos,
+            &tc_depth,
+            Arc::new(AtomicBool::new(false)),
+            &mut helpers,
+            |_| {},
+        );
+        assert!(matches!(book_out, SearchOutcome::Book { .. }));
+        for h in &helpers {
+            assert_eq!(
+                h.history_entry(Color::Black, sentinel),
+                600,
+                "book move must not launch or decay helpers"
+            );
+        }
     }
 
     #[test]
     fn timed_search_respects_use_book_flag_and_emits_events() {
         let mut pos = Position::startpos();
         let tc = TimeControl {
-            byoyomi: Some(50),
+            byoyomi: Some(1_000),
             ..Default::default()
         };
 
@@ -1859,9 +2289,22 @@ mod tests {
             stop_flag: &stop_flag,
             max_nodes: None,
         };
-        // ply=1 で狭いウィンドウ (beta = 500) で探索すると 5i4i が失敗し、G*5b が駒打ち静手ベータカットを起こす
-        let score = det_engine.negamax(&mut drop_pos_with_prev, 2, 499, 500, 1, false, &ctx);
-        assert!(score >= 500, "G*5b must cause beta cutoff (got {score})");
+        // ply=1 で 1 手詰めウィンドウ (beta = MATE_SCORE - 2) で探索すると 5i4i が失敗し、
+        // G*5b（頭金で即詰み・非捕獲駒打ち）が駒打ち静手ベータカットを起こす
+        let mate1_beta = MATE_SCORE - 2;
+        let score = det_engine.negamax(
+            &mut drop_pos_with_prev,
+            2,
+            mate1_beta - 1,
+            mate1_beta,
+            1,
+            false,
+            &ctx,
+        );
+        assert_eq!(
+            score, mate1_beta,
+            "G*5b must cause beta cutoff at mate-in-1 score (got {score})"
+        );
         assert_eq!(
             det_engine.killer_moves[1][0],
             Some(winning_drop),
@@ -1880,7 +2323,15 @@ mod tests {
         det_engine.clear();
         det_engine.history[Color::Black.index()][failed_idx][failed_quiet.to().index()] = 4_000;
         det_engine.history[Color::Black.index()][win_idx][winning_drop.to().index()] = 2_000;
-        let _ = det_engine.negamax(&mut drop_pos_with_prev, 2, 499, 500, 1, true, &ctx);
+        let _ = det_engine.negamax(
+            &mut drop_pos_with_prev,
+            2,
+            mate1_beta - 1,
+            mate1_beta,
+            1,
+            true,
+            &ctx,
+        );
         assert_eq!(
             det_engine.probe_counter_move(Color::Black, opp_drop),
             Some(winning_drop),
@@ -2091,8 +2542,8 @@ mod tests {
             "Futility Pruning must protect checking quiet moves 4c5b/5c5b (got score={score})"
         );
 
-        // 2. 王手手のない劣勢局面では、PV 窓は全静手を探索する一方、非PV 窓は Futility で非王手静手を枝刈りする
-        let quiet_losing_sfen = "4k4/9/9/9/9/9/r1rg1g3/9/4K4 b - 1";
+        // 2. 王手手・被 1 手詰め脅威のない劣勢局面では、PV 窓は全静手を探索する一方、非PV 窓は Futility で非王手静手を枝刈りする
+        let quiet_losing_sfen = "4k4/9/r1rg1g3/9/9/9/9/9/4K4 b - 1";
         let run_case = |alpha: i32, beta: i32| -> u64 {
             let mut p = Position::from_sfen(quiet_losing_sfen).unwrap();
             let mut eng = SearchEngine::new(1).with_use_book(false);
@@ -2740,6 +3191,133 @@ mod tests {
                 score, 1,
                 "NMP must clamp false mate score from null search to beta=1 (got {score})"
             );
+        }
+    }
+
+    #[test]
+    fn negamax_mate_1ply_soundness_across_pruning_gates_and_defense() {
+        // 1. Offensive Futility (depth=1) & LMP (depth=2) at non-PV ply=1 return exact MATE_SCORE - 2 (27_998)
+        {
+            let sfen = "4k4/3p1p3/4GG3/9/9/9/r1r1g1g2/9/4K4 b - 1";
+            let mut pos_f = Position::from_sfen(sfen).unwrap();
+            let mut eng_f = SearchEngine::new(2).with_use_book(false);
+            eng_f.killer_moves[1][0] = Some(Move::from_usi("5i4i").unwrap());
+            let score_f = with_infinite_ctx(pos_f.side_to_move, |ctx| {
+                eng_f.negamax(&mut pos_f, 1, 0, 1, 1, false, ctx)
+            });
+            assert_eq!(score_f, MATE_SCORE - 2);
+
+            let mut pos_l = Position::from_sfen(sfen).unwrap();
+            let mut eng_l = SearchEngine::new(2).with_use_book(false);
+            eng_l.set_history_entry(Color::Black, Move::from_usi("4c5b").unwrap(), -16_000);
+            eng_l.set_history_entry(Color::Black, Move::from_usi("5c5b").unwrap(), -16_000);
+            let score_l = with_infinite_ctx(pos_l.side_to_move, |ctx| {
+                eng_l.negamax(&mut pos_l, 2, 0, 1, 1, false, ctx)
+            });
+            assert_eq!(score_l, MATE_SCORE - 2);
+        }
+
+        // 2. Defensive leaf mate avoidance:
+        //    先手玉 5i は 6h/4h 歩・6i/4i 香で囲われ、後手は持ち駒 g + 5g 金で g*5h が 1 手詰め脅威。
+        //    先手は大きく駒得（飛角等）だが、放置手は qsearch(ply=2, qply=0) の mate_1ply で
+        //    -MATE_SCORE + 3 (-27_997) と正確に評価されるため、NMP(depth=3) も偽カットせず防衛手を選ぶ。
+        let threat_sfen = "4k4/9/9/9/9/9/R3g4/3P1P3/3LKL3 b RBg 1";
+        let threat_base = Position::from_sfen(threat_sfen).unwrap();
+        assert!(!threat_base.is_in_check(Color::Black));
+        assert!(!threat_base.is_in_check(Color::White));
+        // Sanity: if Black passes (null move), White has an immediate 1-ply mate (g*5h) via qsearch
+        {
+            let mut after_pass = threat_base.clone();
+            after_pass.do_null_move();
+            let mut eng_pass = SearchEngine::new(1).with_use_book(false);
+            let white_mate_score = with_infinite_ctx(after_pass.side_to_move, |ctx| {
+                super::super::qsearch::quiescence(&mut eng_pass, &mut after_pass, -INF, INF, 2, ctx)
+            });
+            assert_eq!(
+                white_mate_score,
+                MATE_SCORE - 3,
+                "after null move, White must have an exact 1-ply mate (g*5h) at ply=2"
+            );
+        }
+        // Check Black's non-PV depth=1 detects the mate loss on a blundering quiet move
+        {
+            let mut blunder = threat_base.clone();
+            let blunder_mv = Move::from_usi("9g9f").unwrap();
+            assert!(MoveGenerator::generate_legal_moves(&mut blunder).contains(&blunder_mv));
+            let mut eng = SearchEngine::new(2).with_use_book(false);
+            let score = eng.with_move(&mut blunder, blunder_mv, 2, |e, p| {
+                with_infinite_ctx(p.side_to_move, |ctx| {
+                    -e.negamax(p, 0, -INF, INF, 2, false, ctx)
+                })
+            });
+            assert_eq!(
+                score,
+                -MATE_SCORE + 3,
+                "blundering quiet move at depth=1 must return exact -MATE_SCORE + 3 (-27_997) via qsearch mate_1ply"
+            );
+        }
+        // Check Black's non-PV NMP at depth=3 does NOT falsely beta-cut in 3 nodes
+        {
+            let mut pos = threat_base.clone();
+            let mut eng = SearchEngine::new(2).with_use_book(false);
+            assert!(eng.evaluate(&pos) > 100);
+            let score = with_infinite_ctx(pos.side_to_move, |ctx| {
+                eng.negamax(&mut pos, 3, 0, 1, 1, true, ctx)
+            });
+            assert!(
+                eng.nodes() > 3,
+                "NMP at depth=3 must NOT falsely beta-cut in 3 nodes when opponent threatens mate-in-1 (nodes={})",
+                eng.nodes()
+            );
+            assert_eq!(
+                score, 1,
+                "Black has legal defenses stopping g*5h (e.g., 9g5g) so depth=3 [0,1] must succeed after real search"
+            );
+        }
+
+        // 3. RFP audit (non-PV vs PV):
+        //    PV windows suppress RFP so root/PV searches catch unavoidable opponent 1-ply mates.
+        //    Non-PV zero-window RFP (depth=1..2, non-mate beta) deliberately keeps ADR-0010's
+        //    static-eval cutoff without running a null-move threat search inside RFP.
+        {
+            let mut pos_pv = threat_base.clone();
+            let mut eng_pv = SearchEngine::new(2).with_use_book(false);
+            let eval = eng_pv.evaluate(&pos_pv);
+            let pv_score = with_infinite_ctx(pos_pv.side_to_move, |ctx| {
+                eng_pv.negamax(&mut pos_pv, 1, -INF, INF, 1, false, ctx)
+            });
+            assert!(
+                eng_pv.nodes() > 1,
+                "PV depth=1 must suppress RFP and search defenses against opponent mate-in-1"
+            );
+            assert!(
+                pv_score > -MATE_SCORE + 200,
+                "PV depth=1 must avoid g*5h mate loss (got {pv_score})"
+            );
+
+            // Non-PV zero-window RFP with static_eval - 120 >= beta fires immediately in 1 node
+            let mut pos_rfp = threat_base.clone();
+            let mut eng_rfp = SearchEngine::new(2).with_use_book(false);
+            let rfp_beta = eval - 200;
+            let rfp_score = with_infinite_ctx(pos_rfp.side_to_move, |ctx| {
+                eng_rfp.negamax(&mut pos_rfp, 1, rfp_beta - 1, rfp_beta, 1, false, ctx)
+            });
+            assert_eq!(rfp_score, rfp_beta);
+            assert_eq!(eng_rfp.nodes(), 1);
+        }
+
+        // 4. qsearch SEE audit:
+        //    mate_1ply runs at qply == 0 before stand_pat and capture SEE pruning, so a quiet/drop
+        //    1-ply mate is never masked by negative-SEE capture pruning or stand_pat cutoff.
+        {
+            let mut mate_pos = Position::from_sfen("4k4/3p1p3/4G4/9/9/9/r1r6/9/4K4 b G 1").unwrap();
+            let mut eng_qs = SearchEngine::new(1).with_use_book(false);
+            assert!(eng_qs.evaluate(&mate_pos) < 0);
+            let qs_score = with_infinite_ctx(mate_pos.side_to_move, |ctx| {
+                super::super::qsearch::quiescence(&mut eng_qs, &mut mate_pos, -INF, INF, 2, ctx)
+            });
+            assert_eq!(qs_score, MATE_SCORE - 3);
+            assert_eq!(eng_qs.nodes(), 1);
         }
     }
 }

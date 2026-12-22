@@ -654,7 +654,8 @@ fn test_selfplay_declaration_win_outcome_csa_kachi_and_ply_exclusion() {
     let one_ply_to_white_decl_sfen = "K8/9/9/9/9/9/3pp4/2ssgg3/+s+n+l+p4k b 2r1b2p 1";
     // Black K at 9d enters enemy zone on ply 1 (9d9c / 9d8c), White K at 1i cannot interfere,
     // and Black declares win on ply 3.
-    let two_plies_to_black_decl_sfen = "4+P+L+N+S1/3GGSS2/4PP3/K8/9/9/9/9/8k b 2R1B3P 1";
+    // (Replaces the earlier `2R1B3P` hand fixture where `B*3g` is actually a forced mate.)
+    let two_plies_to_black_decl_sfen = "1RRBBGGGG/1PPPPPPPP/9/K8/9/9/9/9/8k b - 1";
 
     let mut engine = SearchEngine::new(4).with_use_book(false);
     let mut rng = SimpleRng::new(0x5eed_cafe);

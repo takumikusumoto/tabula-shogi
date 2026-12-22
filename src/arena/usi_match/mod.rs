@@ -1,5 +1,6 @@
 pub mod arbiter;
 pub mod cli;
+pub mod openings;
 pub mod session;
 pub mod summary;
 
@@ -17,6 +18,7 @@ pub use cli::{
     DEFAULT_WATCHDOG_SEC, EvalSpec, SearchControl, UsiMatchCliAction, UsiMatchConfig, help_text,
     inspect_eval_spec, parse_usi_match_args, validate_config_preflight,
 };
+pub use openings::{OpeningSuite, load_openings_file, validate_opening_sfen};
 pub use session::{
     EngineSide, HandshakeError, ProcessUsiSession, RecvError, STDERR_MAX_BYTES,
     STDERR_MAX_LINE_BYTES, STDERR_MAX_LINES, SessionInitError, UsiEngineOptions, UsiSession,

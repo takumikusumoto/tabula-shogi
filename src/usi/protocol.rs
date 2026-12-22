@@ -15,9 +15,13 @@ fn println_and_flush(line: &str) {
     let _ = handle.flush();
 }
 
+fn format_pv(pv: &[crate::types::Move]) -> String {
+    pv.iter().map(|m| m.to_usi()).collect::<Vec<_>>().join(" ")
+}
+
 enum ActiveSearch {
-    Search(thread::JoinHandle<SearchEngine>),
-    Mate(thread::JoinHandle<()>),
+    Search(thread::JoinHandle<(SearchEngine, Option<Vec<SearchEngine>>)>),
+    Mate(thread::JoinHandle<Box<crate::search::DfpnSolver>>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +105,11 @@ fn load_default_halfkp_two_stage(
 pub struct UsiHandler {
     pos: Position,
     engine: Option<SearchEngine>,
+    /// Persistent Lazy SMP helper search engines (`threads.saturating_sub(1)` when idle),
+    /// sharing only `Arc<TranspositionTable>` and immutable `Arc<HalfKPEvaluator>` with `engine`.
+    helpers: Vec<SearchEngine>,
+    /// Detached reusable root df-pn solver when `engine` is not yet constructed.
+    dfpn_solver: Option<Box<crate::search::DfpnSolver>>,
     eval_mode: EvalMode,
     threads: usize,
     tt_size_mb: usize,
@@ -161,6 +170,8 @@ impl UsiHandler {
             engine: Some(
                 SearchEngine::new(DEFAULT_TT_SIZE_MB).with_eval_mode(initial_eval.clone()),
             ),
+            helpers: Vec::new(),
+            dfpn_solver: None,
             eval_mode: initial_eval,
             threads: DEFAULT_THREADS,
             tt_size_mb: DEFAULT_TT_SIZE_MB,
@@ -220,11 +231,19 @@ impl UsiHandler {
                         self.stop_search_if_running();
                         self.tt_size_mb = mb;
                         self.engine = Some(self.build_fresh_engine(mb));
+                        self.helpers.clear();
+                        self.sync_helpers();
                     }
                 } else if name.eq_ignore_ascii_case("threads")
                     && let Ok(t) = value.parse::<usize>()
                 {
-                    self.threads = t.clamp(1, 64);
+                    let new_threads = t.clamp(1, 64);
+                    if new_threads != self.threads {
+                        self.stop_search_if_running();
+                        self.threads = new_threads;
+                        self.helpers.clear();
+                        self.sync_helpers();
+                    }
                 } else if name.eq_ignore_ascii_case("ownbook") {
                     if value.eq_ignore_ascii_case("true") {
                         self.use_book = true;
@@ -269,6 +288,13 @@ impl UsiHandler {
             }
             UsiCommand::UsiNewGame => {
                 self.reclaim_engine_mut().clear();
+                for helper in &mut self.helpers {
+                    helper.clear_local_state();
+                }
+                self.sync_helpers();
+                if let Some(solver) = self.dfpn_solver.as_mut() {
+                    solver.clear();
+                }
                 self.pos = Position::startpos();
             }
             UsiCommand::Position { sfen, moves } => {
@@ -290,8 +316,8 @@ impl UsiHandler {
             UsiCommand::Go(tc) => {
                 self.start_search(tc);
             }
-            UsiCommand::GoMate(_limit) => {
-                self.start_mate_search();
+            UsiCommand::GoMate(limit) => {
+                self.start_mate_search(limit);
             }
             UsiCommand::Stop => {
                 self.stop_search_if_running();
@@ -360,17 +386,56 @@ impl UsiHandler {
         self.use_book
     }
 
-    fn build_fresh_engine(&self, tt_size_mb: usize) -> SearchEngine {
-        SearchEngine::new(tt_size_mb)
+    fn build_fresh_engine(&mut self, tt_size_mb: usize) -> SearchEngine {
+        let mut engine = SearchEngine::new(tt_size_mb)
             .with_eval_mode(self.eval_mode.clone())
-            .with_use_book(self.use_book)
+            .with_use_book(self.use_book);
+        if let Some(solver) = self.dfpn_solver.take() {
+            engine.set_dfpn_solver(solver);
+        }
+        engine
+    }
+
+    fn sync_helpers(&mut self) {
+        let Some(eng) = self.engine.as_ref() else {
+            self.helpers.clear();
+            return;
+        };
+        let shared_tt = Arc::clone(&eng.tt);
+        let desired = self.threads.saturating_sub(1);
+        if self.helpers.iter().any(|h| !Arc::ptr_eq(&h.tt, &shared_tt)) {
+            self.helpers.clear();
+        }
+        self.helpers.truncate(desired);
+        for helper in &mut self.helpers {
+            helper.set_eval_mode(self.eval_mode.clone());
+            helper.use_book = false;
+        }
+        while self.helpers.len() < desired {
+            self.helpers.push(
+                SearchEngine::with_shared_tt(Arc::clone(&shared_tt))
+                    .with_eval_mode(self.eval_mode.clone())
+                    .with_use_book(false),
+            );
+        }
     }
 
     fn set_eval_mode(&mut self, mode: EvalMode) {
+        self.stop_search_if_running();
+        let changed = !self.eval_mode.same_identity(&mode);
         self.eval_mode = mode.clone();
         if let Some(eng) = self.engine.as_mut() {
-            eng.eval_mode = mode;
+            eng.set_eval_mode(mode);
+            if changed {
+                eng.clear();
+            }
         }
+        if changed {
+            for helper in &mut self.helpers {
+                helper.clear_local_state();
+            }
+        }
+        self.sync_helpers();
     }
 
     fn reclaim_engine_mut(&mut self) -> &mut SearchEngine {
@@ -440,9 +505,20 @@ impl UsiHandler {
         }
     }
 
+    fn is_same_loaded_halfkp(&self, path: &str) -> bool {
+        matches!(self.eval_mode, EvalMode::HalfKP(_))
+            && self
+                .loaded_halfkp
+                .as_ref()
+                .is_some_and(|info| info.path == path)
+    }
+
     fn switch_to_halfkp_eval_mode(&mut self) {
         if self.halfkp_path_explicit {
             let path = self.halfkp_path.clone();
+            if self.is_same_loaded_halfkp(&path) {
+                return;
+            }
             match EvalMode::load_halfkp_with_sha256(&path) {
                 Ok((mode, digest)) => {
                     self.commit_loaded_halfkp(mode, path, digest, true);
@@ -456,6 +532,10 @@ impl UsiHandler {
             return;
         }
 
+        let default_path = self.halfkp_path.clone();
+        if self.is_same_loaded_halfkp(&default_path) {
+            return;
+        }
         match load_default_halfkp_two_stage(None, self.exe_path.as_deref()) {
             Ok(Some(loaded)) => {
                 self.commit_loaded_halfkp(loaded.mode, loaded.path, loaded.digest, false);
@@ -512,83 +592,83 @@ impl UsiHandler {
         let eval_mode = self.eval_mode.clone();
         let use_book = self.use_book;
 
-        // 同一対局内の連続 go で TT およびメイン探索ヒューリスティック（History / Countermove）を引き継ぐ
-        let mut main_engine = self
-            .engine
-            .take()
-            .unwrap_or_else(|| self.build_fresh_engine(self.tt_size_mb));
-        main_engine.eval_mode = eval_mode.clone();
+        // 同一対局内の連続 go で TT およびメイン／ヘルパー探索ヒューリスティック（History / Countermove / Finny Table）を引き継ぐ
+        if self.engine.is_none() {
+            self.engine = Some(self.build_fresh_engine(self.tt_size_mb));
+        }
+        self.sync_helpers();
+
+        let mut main_engine = self.engine.take().expect("engine initialized above");
+        main_engine.set_eval_mode(eval_mode);
         main_engine.use_book = use_book;
-        let shared_tt = Arc::clone(&main_engine.tt);
 
-        // マルチスレッド Lazy SMP 探索（メイン探索は本スレッド上で直接実行し終了後に SearchEngine を返却）
+        // go nodes 指定時は厳密な単一ノード予算を守るためヘルパーを起動せず温存する
+        let mut helpers = if num_threads > 1 && tc.nodes.is_none() {
+            Some(std::mem::take(&mut self.helpers))
+        } else {
+            None
+        };
+
+        // マルチスレッド Lazy SMP 探索（ヘルパースレッドは TT 世代更新後に scoped 起動・回収）
         let handle = thread::spawn(move || {
-            let mut helper_handles = Vec::with_capacity(num_threads.saturating_sub(1));
-
-            // ヘルパースレッド (Thread 1..num_threads)
-            // go nodes 指定時は厳密な単一ノード予算を守るためヘルパースレッドを起動しない
-            if num_threads > 1 && tc.nodes.is_none() {
-                for thread_id in 1..num_threads {
-                    let helper_tt = Arc::clone(&shared_tt);
-                    let mut helper_pos = main_pos.clone();
-                    let helper_tc = tc;
-                    let helper_stop = Arc::clone(&stop_flag);
-                    let helper_eval = eval_mode.clone();
-
-                    let h = thread::spawn(move || {
-                        let mut searcher = SearchEngine::with_shared_tt(helper_tt)
-                            .with_eval_mode(helper_eval)
-                            .with_use_book(false);
-                        searcher.search_helper(&mut helper_pos, &helper_tc, helper_stop, thread_id);
-                    });
-                    helper_handles.push(h);
+            let mut on_event = |event| match event {
+                crate::search::SearchEvent::DeclarationWin => {
+                    println!("info score mate +");
                 }
-            }
+                crate::search::SearchEvent::BookMove(mv) => {
+                    println!("info string book move found: {}", mv.to_usi());
+                }
+                crate::search::SearchEvent::IllegalBookMove(mv) => {
+                    eprintln!(
+                        "Warning: Book move {} is not legal in current position! Falling back to search.",
+                        mv.to_usi()
+                    );
+                }
+                crate::search::SearchEvent::MateFound {
+                    best_move,
+                    plies,
+                    pv,
+                } => {
+                    let pv_str = if pv.is_empty() {
+                        best_move.to_usi()
+                    } else {
+                        format_pv(&pv)
+                    };
+                    println!("info score mate {plies} pv {pv_str}");
+                }
+                crate::search::SearchEvent::Iteration(info) => {
+                    let pv_str = info
+                        .pv
+                        .iter()
+                        .map(|m| m.to_usi())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let score_str = match info.mate_in() {
+                        Some(mate_in) => format!("score mate {mate_in}"),
+                        None => format!("score cp {}", info.score),
+                    };
+                    println!(
+                        "info depth {} {} time {} nodes {} nps {} hashfull {} pv {}",
+                        info.depth,
+                        score_str,
+                        info.elapsed_ms,
+                        info.nodes,
+                        info.nps,
+                        info.hashfull,
+                        pv_str
+                    );
+                }
+            };
 
-            let outcome = main_engine.search_with_events(
+            let outcome = main_engine.search_with_events_and_helpers(
                 &mut main_pos,
                 &tc,
                 Arc::clone(&stop_flag),
-                |event| match event {
-                    crate::search::SearchEvent::DeclarationWin => {
-                        println!("info score mate +");
-                    }
-                    crate::search::SearchEvent::BookMove(mv) => {
-                        println!("info string book move found: {}", mv.to_usi());
-                    }
-                    crate::search::SearchEvent::IllegalBookMove(mv) => {
-                        eprintln!(
-                            "Warning: Book move {} is not legal in current position! Falling back to search.",
-                            mv.to_usi()
-                        );
-                    }
-                    crate::search::SearchEvent::MateFound(mv) => {
-                        println!("info score mate 1 pv {}", mv.to_usi());
-                    }
-                    crate::search::SearchEvent::Iteration(info) => {
-                        let pv_str = info
-                            .pv
-                            .iter()
-                            .map(|m| m.to_usi())
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let score_str = match info.mate_in() {
-                            Some(mate_in) => format!("score mate {mate_in}"),
-                            None => format!("score cp {}", info.score),
-                        };
-                        println!(
-                            "info depth {} {} time {} nodes {} nps {} pv {}",
-                            info.depth, score_str, info.elapsed_ms, info.nodes, info.nps, pv_str
-                        );
-                    }
-                },
+                helpers.as_deref_mut().unwrap_or(&mut []),
+                &mut on_event,
             );
 
-            // メイン探索が終了したらヘルパースレッドに停止フラグを通知
             stop_flag.store(true, Ordering::Relaxed);
-            for h in helper_handles {
-                let _ = h.join();
-            }
 
             match outcome {
                 crate::search::SearchOutcome::DeclarationWin => {
@@ -603,21 +683,34 @@ impl UsiHandler {
                 }
             }
 
-            main_engine
+            (main_engine, helpers)
         });
 
         self.active_search = Some(ActiveSearch::Search(handle));
     }
 
-    fn start_mate_search(&mut self) {
+    fn start_mate_search(&mut self, limit_ms: Option<u64>) {
         self.stop_search_if_running();
 
+        self.stop_flag.store(false, Ordering::Relaxed);
+        let stop_flag = Arc::clone(&self.stop_flag);
         let mut pos = self.pos.clone();
+        let mut solver = self
+            .engine
+            .as_mut()
+            .and_then(SearchEngine::take_dfpn_solver)
+            .or_else(|| self.dfpn_solver.take())
+            .unwrap_or_else(|| Box::new(crate::search::DfpnSolver::new(500_000)));
+        solver.set_max_nodes(500_000);
+        let deadline =
+            limit_ms.map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+
         let handle = thread::spawn(move || {
-            let mut solver = crate::search::DfpnSolver::new(500_000);
-            let (is_mate, mate_move) = solver.solve(&mut pos);
-            if is_mate {
-                if let Some(mv) = mate_move {
+            let result = solver.solve_full(&mut pos, Some(stop_flag.as_ref()), deadline);
+            if result.is_mate {
+                if !result.pv.is_empty() {
+                    println_and_flush(&format!("checkmate {}", format_pv(&result.pv)));
+                } else if let Some(mv) = result.best_move {
                     println_and_flush(&format!("checkmate {}", mv.to_usi()));
                 } else {
                     println_and_flush("checkmate notimplemented");
@@ -625,6 +718,7 @@ impl UsiHandler {
             } else {
                 println_and_flush("checkmate nomate");
             }
+            solver
         });
 
         self.active_search = Some(ActiveSearch::Mate(handle));
@@ -637,12 +731,24 @@ impl UsiHandler {
         if let Some(active) = self.active_search.take() {
             match active {
                 ActiveSearch::Search(handle) => {
-                    if let Ok(engine) = handle.join() {
+                    if let Ok((mut engine, returned_helpers)) = handle.join() {
+                        if let Some(solver) = self.dfpn_solver.take() {
+                            engine.set_dfpn_solver(solver);
+                        }
                         self.engine = Some(engine);
+                        if let Some(helpers) = returned_helpers {
+                            self.helpers = helpers;
+                        }
                     }
                 }
                 ActiveSearch::Mate(handle) => {
-                    let _ = handle.join();
+                    if let Ok(solver) = handle.join() {
+                        if let Some(engine) = self.engine.as_mut() {
+                            engine.set_dfpn_solver(solver);
+                        } else {
+                            self.dfpn_solver = Some(solver);
+                        }
+                    }
                 }
             }
         }
@@ -817,5 +923,323 @@ mod tests {
         assert!(err.attempted_path.contains("corrupt_cwd"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usi_lazy_smp_helpers_persist_decay_and_reset_on_lifecycle_commands() {
+        use crate::eval::HalfKPEvaluator;
+
+        let eval_a = Arc::new(HalfKPEvaluator::new());
+        let mut eval_b_raw = HalfKPEvaluator::new();
+        eval_b_raw.output_bias = 123_456;
+        let eval_b = Arc::new(eval_b_raw);
+
+        let mut handler = UsiHandler::new();
+        handler.process_command(UsiCommand::SetOption {
+            name: "OwnBook".to_string(),
+            value: "false".to_string(),
+        });
+        handler.set_eval_mode(EvalMode::HalfKP(Arc::clone(&eval_a)));
+        handler.process_command(UsiCommand::SetOption {
+            name: "USI_Hash".to_string(),
+            value: "4".to_string(),
+        });
+        handler.process_command(UsiCommand::SetOption {
+            name: "Threads".to_string(),
+            value: "4".to_string(),
+        });
+
+        assert_eq!(handler.helpers.len(), 3);
+        let main_tt = Arc::clone(&handler.engine.as_ref().unwrap().tt);
+        for (i, h) in handler.helpers.iter().enumerate() {
+            assert!(
+                Arc::ptr_eq(&h.tt, &main_tt),
+                "helper {i} must share Arc<TranspositionTable> with main engine"
+            );
+            assert!(
+                h.eval_mode()
+                    .same_identity(&EvalMode::HalfKP(Arc::clone(&eval_a))),
+                "helper {i} must share Arc<HalfKPEvaluator> with main engine"
+            );
+            assert!(!h.use_book, "helper {i} must always have use_book=false");
+            assert!(
+                !h.has_dfpn_solver(),
+                "helper {i} must not allocate dfpn_solver"
+            );
+        }
+
+        // Inject sentinels into every helper, then run a depth-4 search and check decay + persistence.
+        let sentinel_mv = Move::from_usi("9i9h").unwrap();
+        let prev_drop = Move::from_usi("P*8e").unwrap();
+        let reply_drop = Move::from_usi("S*7e").unwrap();
+        for (i, h) in handler.helpers.iter_mut().enumerate() {
+            h.set_history_entry(Color::Black, sentinel_mv, (800 + i * 40) as i16);
+            h.set_counter_move_entry(Color::Black, prev_drop, reply_drop);
+        }
+
+        handler.process_command(UsiCommand::Position {
+            sfen: Some(
+                "lnsg3nl/1r2gk1b1/p2pppp2/2p3s1p/1p5P1/2P3P2/PP1SPPN1P/1BG1K2R1/LNS2G2L b Pp 35"
+                    .to_string(),
+            ),
+            moves: vec![],
+        });
+        handler.process_command(UsiCommand::Go(TimeControl {
+            depth: Some(4),
+            ..Default::default()
+        }));
+        handler.finish_active_search(false);
+
+        assert_eq!(handler.helpers.len(), 3);
+        for (i, h) in handler.helpers.iter().enumerate() {
+            assert_eq!(
+                h.history_entry(Color::Black, sentinel_mv),
+                ((800 + i * 40) / 2) as i16,
+                "helper {i} history must decay /= 2 across consecutive go"
+            );
+            assert_eq!(
+                h.counter_move_entry(Color::Black, prev_drop),
+                Some(reply_drop),
+                "helper {i} counter_moves must persist across consecutive go"
+            );
+            assert!(
+                h.has_computed_halfkp_root(),
+                "helper {i} Finny Table / root accumulator must remain initialized"
+            );
+            assert!(!h.has_dfpn_solver());
+        }
+
+        // Setting Threads to the same value (4) preserves helpers without wiping state.
+        handler.process_command(UsiCommand::SetOption {
+            name: "Threads".to_string(),
+            value: "4".to_string(),
+        });
+        assert_eq!(
+            handler.helpers[0].counter_move_entry(Color::Black, prev_drop),
+            Some(reply_drop)
+        );
+
+        // go nodes under Threads=4 must leave helpers completely untouched (no decay).
+        handler.process_command(UsiCommand::Go(TimeControl {
+            nodes: Some(20),
+            ..Default::default()
+        }));
+        handler.finish_active_search(false);
+        assert_eq!(
+            handler.helpers[0].history_entry(Color::Black, sentinel_mv),
+            400,
+            "go nodes under Threads=4 must not launch or decay helpers"
+        );
+
+        // usinewgame resets shared TT, main engine, and all helpers' local state.
+        handler.process_command(UsiCommand::UsiNewGame);
+        assert_eq!(handler.helpers.len(), 3);
+        assert_eq!(handler.engine.as_ref().unwrap().tt.generation(), 0);
+        for (i, h) in handler.helpers.iter().enumerate() {
+            assert!(
+                !h.has_nonzero_history(),
+                "usinewgame must clear helper {i} history"
+            );
+            assert!(
+                !h.has_nonzero_counter_moves(),
+                "usinewgame must clear helper {i} counter_moves"
+            );
+            assert!(
+                !h.has_computed_halfkp_root(),
+                "usinewgame must clear helper {i} Finny/acc"
+            );
+        }
+
+        // Re-populate helpers, then verify USI_Hash change rebuilds main + helpers with a new TT.
+        handler.helpers[0].set_history_entry(Color::Black, sentinel_mv, 500);
+        let old_tt = Arc::clone(&handler.engine.as_ref().unwrap().tt);
+        handler.process_command(UsiCommand::SetOption {
+            name: "USI_Hash".to_string(),
+            value: "8".to_string(),
+        });
+        let new_tt = Arc::clone(&handler.engine.as_ref().unwrap().tt);
+        assert!(!Arc::ptr_eq(&old_tt, &new_tt));
+        assert_eq!(handler.helpers.len(), 3);
+        for h in &handler.helpers {
+            assert!(Arc::ptr_eq(&h.tt, &new_tt));
+            assert!(!h.has_nonzero_history());
+        }
+
+        // Re-populate helpers, then verify Threads change resizes and clears cleanly (4 -> 2 -> 1 -> 4).
+        handler.helpers[0].set_history_entry(Color::Black, sentinel_mv, 300);
+        handler.process_command(UsiCommand::SetOption {
+            name: "Threads".to_string(),
+            value: "2".to_string(),
+        });
+        assert_eq!(handler.helpers.len(), 1);
+        assert!(!handler.helpers[0].has_nonzero_history());
+        handler.process_command(UsiCommand::SetOption {
+            name: "Threads".to_string(),
+            value: "1".to_string(),
+        });
+        assert_eq!(handler.helpers.len(), 0);
+        handler.process_command(UsiCommand::SetOption {
+            name: "Threads".to_string(),
+            value: "4".to_string(),
+        });
+        assert_eq!(handler.helpers.len(), 3);
+
+        // Re-populate helpers, then verify Evaluation Model switch resets TT + main + helpers.
+        handler.engine.as_mut().unwrap().tt.new_search();
+        for h in &mut handler.helpers {
+            h.set_history_entry(Color::Black, sentinel_mv, 200);
+            h.set_counter_move_entry(Color::Black, prev_drop, reply_drop);
+        }
+        handler.set_eval_mode(EvalMode::HalfKP(Arc::clone(&eval_b)));
+        assert_eq!(handler.engine.as_ref().unwrap().tt.generation(), 0);
+        assert_eq!(handler.helpers.len(), 3);
+        for h in &handler.helpers {
+            assert!(
+                h.eval_mode()
+                    .same_identity(&EvalMode::HalfKP(Arc::clone(&eval_b)))
+            );
+            assert!(!h.has_nonzero_history());
+            assert!(!h.has_nonzero_counter_moves());
+            assert!(!h.has_computed_halfkp_root());
+        }
+    }
+
+    #[test]
+    fn halfkp_file_followed_by_eval_type_halfkp_reuses_loaded_arc_without_reloading() {
+        use crate::eval::HalfKPEvaluator;
+        use std::fs;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "tabula_usi_halfkp_dedup_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let model_a = dir.join("model_a.bin");
+        let model_b = dir.join("model_b.bin");
+        let mut raw_a = HalfKPEvaluator::new();
+        raw_a.output_bias = 111_111;
+        raw_a.save_to_file(&model_a.to_string_lossy()).unwrap();
+        let mut raw_b = HalfKPEvaluator::new();
+        raw_b.output_bias = 222_222;
+        raw_b.save_to_file(&model_b.to_string_lossy()).unwrap();
+
+        let path_a = model_a.display().to_string();
+        let path_b = model_b.display().to_string();
+
+        let mut handler = UsiHandler::new_with_paths(Some(&dir), None);
+        handler.process_command(UsiCommand::SetOption {
+            name: "HalfKP_File".to_string(),
+            value: path_a.clone(),
+        });
+        let arc_after_file = match handler.eval_mode() {
+            EvalMode::HalfKP(a) => Arc::clone(a),
+            other => panic!(
+                "expected HalfKP mode after HalfKP_File, got {}",
+                other.label()
+            ),
+        };
+
+        // Sentinel in TT generation confirms Eval_Type=HalfKP does not trigger a reload/reset.
+        handler.engine.as_mut().unwrap().tt.new_search();
+        assert_eq!(handler.engine.as_ref().unwrap().tt.generation(), 1);
+
+        // Sending Eval_Type=HalfKP for the exact same already-loaded path must reuse the Arc.
+        handler.process_command(UsiCommand::SetOption {
+            name: "Eval_Type".to_string(),
+            value: "HalfKP".to_string(),
+        });
+        let arc_after_eval_type = match handler.eval_mode() {
+            EvalMode::HalfKP(a) => Arc::clone(a),
+            other => panic!(
+                "expected HalfKP mode after Eval_Type, got {}",
+                other.label()
+            ),
+        };
+        assert!(
+            Arc::ptr_eq(&arc_after_file, &arc_after_eval_type),
+            "Eval_Type=HalfKP must reuse already-loaded Arc<HalfKPEvaluator> for the same path"
+        );
+        assert_eq!(
+            handler.engine.as_ref().unwrap().tt.generation(),
+            1,
+            "skipped duplicate HalfKP load must not clear TT state"
+        );
+
+        // Switching away to HCE and back to HalfKP must reload cleanly.
+        handler.process_command(UsiCommand::SetOption {
+            name: "Eval_Type".to_string(),
+            value: "HCE".to_string(),
+        });
+        handler.process_command(UsiCommand::SetOption {
+            name: "Eval_Type".to_string(),
+            value: "HalfKP".to_string(),
+        });
+        let arc_after_hce_roundtrip = match handler.eval_mode() {
+            EvalMode::HalfKP(a) => Arc::clone(a),
+            other => panic!(
+                "expected HalfKP mode after HCE round-trip, got {}",
+                other.label()
+            ),
+        };
+        assert!(
+            !Arc::ptr_eq(&arc_after_file, &arc_after_hce_roundtrip),
+            "switching HCE -> HalfKP must reload from disk"
+        );
+        assert_eq!(arc_after_hce_roundtrip.output_bias, 111_111);
+
+        // Switching away to NNUE and back to HalfKP must reload cleanly.
+        handler.process_command(UsiCommand::SetOption {
+            name: "Eval_Type".to_string(),
+            value: "NNUE".to_string(),
+        });
+        handler.process_command(UsiCommand::SetOption {
+            name: "Eval_Type".to_string(),
+            value: "HalfKP".to_string(),
+        });
+        let arc_after_nnue_roundtrip = match handler.eval_mode() {
+            EvalMode::HalfKP(a) => Arc::clone(a),
+            other => panic!(
+                "expected HalfKP mode after NNUE round-trip, got {}",
+                other.label()
+            ),
+        };
+        assert!(
+            !Arc::ptr_eq(&arc_after_hce_roundtrip, &arc_after_nnue_roundtrip),
+            "switching NNUE -> HalfKP must reload from disk"
+        );
+        assert_eq!(arc_after_nnue_roundtrip.output_bias, 111_111);
+
+        // Changing HalfKP_File to a different path must load the new model, and a trailing
+        // Eval_Type=HalfKP must reuse that newly loaded Arc.
+        handler.process_command(UsiCommand::SetOption {
+            name: "HalfKP_File".to_string(),
+            value: path_b,
+        });
+        let arc_b1 = match handler.eval_mode() {
+            EvalMode::HalfKP(a) => Arc::clone(a),
+            other => panic!("expected HalfKP mode for model_b, got {}", other.label()),
+        };
+        assert_eq!(arc_b1.output_bias, 222_222);
+        assert!(!Arc::ptr_eq(&arc_after_nnue_roundtrip, &arc_b1));
+        handler.process_command(UsiCommand::SetOption {
+            name: "Eval_Type".to_string(),
+            value: "HalfKP".to_string(),
+        });
+        let arc_b2 = match handler.eval_mode() {
+            EvalMode::HalfKP(a) => Arc::clone(a),
+            other => panic!("expected HalfKP mode for model_b, got {}", other.label()),
+        };
+        assert!(
+            Arc::ptr_eq(&arc_b1, &arc_b2),
+            "Eval_Type=HalfKP after switching to model_b must reuse model_b Arc"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

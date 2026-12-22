@@ -258,6 +258,52 @@ pub fn is_king_in_or_entering_enemy_zone(pos: &Position, color: Color) -> bool {
     })
 }
 
+/// 81 マス盤面上で `has_mate_1ply` の速度税を抑えるための軽量近傍ガード（`pos.board` 配列参照のみ・`attacks_to` なし）。
+///
+/// 戻り値 `Some(check_distant)` のときのみ静止探索入口（`qply == 0`）で 1 手詰め検査を行い、
+/// `check_distant` は包囲形（`free_adj <= 2`）で `true` とする（`5x5` 外から紐づく稀な駒打ちや
+/// 自由マス 3 以上での遠隔飛び道具詰みを省く意図的な Mailbox 速度トレードオフ）。
+#[inline(never)]
+pub fn mate_1ply_mode(pos: &Position) -> Option<bool> {
+    let us = pos.side_to_move;
+    let opp = us.opposite();
+    let opp_ksq = pos.king_sq[opp.index()]?;
+    let kf = opp_ksq.file() as i8;
+    let kr = opp_ksq.rank() as i8;
+    let hand = pos.hand[us.index()];
+    let has_non_pawn_hand = (hand[1] | hand[2] | hand[3] | hand[4] | hand[5] | hand[6]) != 0;
+    let mut free_adj = 0u8;
+    let mut has_near_us = false;
+
+    let f_min = (kf - 2).max(0);
+    let f_max = (kf + 2).min(8);
+    let r_min = (kr - 2).max(0);
+    let r_max = (kr + 2).min(8);
+    for f in f_min..=f_max {
+        let base = (f * 9) as usize;
+        let adj_f = (f - kf).abs() <= 1;
+        for r in r_min..=r_max {
+            let is_adj = adj_f && (r - kr).abs() <= 1;
+            let cell = pos.board[base + r as usize];
+            if let Some(p) = cell {
+                if p.color == us && (is_adj || has_non_pawn_hand || p.piece_type != PieceType::Pawn)
+                {
+                    has_near_us = true;
+                }
+            } else if is_adj {
+                free_adj += 1;
+            }
+        }
+    }
+    if free_adj <= 2 {
+        Some(true)
+    } else if has_near_us {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// 疑似合法手 `mv` が相手玉に王手（直接王手または開き王手）を与え得るかの高速保守フィルタ。
 ///
 /// - **偽陰性ゼロ（健全性）**: 実際に王手となる手では必ず `true` を返す。
@@ -330,6 +376,35 @@ mod tests {
         is_tactical: false,
         see: 0,
     };
+
+    #[test]
+    fn mate_1ply_mode_distinguishes_boxed_near_and_safe_kings() {
+        // 1. startpos: free_adj == 3 (4b/5b/6b) and no attacker in 5x5 -> None
+        let startpos =
+            Position::from_sfen("lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 1")
+                .unwrap();
+        assert_eq!(mate_1ply_mode(&startpos), None);
+
+        // 2. boxed king (free_adj <= 2) -> Some(true) (checks distant slider mates too)
+        let boxed = Position::from_sfen("3lkl3/3ppp3/9/9/9/9/9/9/4K4 b R 1").unwrap();
+        assert_eq!(mate_1ply_mode(&boxed), Some(true));
+
+        // 3. open king (free_adj == 5) with Black Gold adjacent -> Some(false)
+        let near_adj = Position::from_sfen("4k4/4G4/9/9/9/9/9/9/4K4 b - 1").unwrap();
+        assert_eq!(mate_1ply_mode(&near_adj), Some(false));
+
+        // 4. open king (free_adj == 5) with only passive Pawn at dist 2 and no hand -> None
+        let far_pawn_no_hand = Position::from_sfen("4k4/9/4P4/9/9/9/9/9/4K4 b - 1").unwrap();
+        assert_eq!(mate_1ply_mode(&far_pawn_no_hand), None);
+
+        // 5. open king (free_adj == 5) with Pawn at dist 2 AND non-pawn piece in hand -> Some(false)
+        let far_pawn_with_hand = Position::from_sfen("4k4/9/4P4/9/9/9/9/9/4K4 b G 1").unwrap();
+        assert_eq!(mate_1ply_mode(&far_pawn_with_hand), Some(false));
+
+        // 6. open king (free_adj == 5) with mobile non-pawn piece at dist 2 and no hand -> Some(false)
+        let far_gold_no_hand = Position::from_sfen("4k4/9/4G4/9/9/9/9/9/4K4 b - 1").unwrap();
+        assert_eq!(mate_1ply_mode(&far_gold_no_hand), Some(false));
+    }
 
     #[test]
     fn lmp_move_limit_follows_simple_depth_quadratic_formula_within_bounds() {

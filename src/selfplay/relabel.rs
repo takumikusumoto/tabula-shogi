@@ -213,7 +213,7 @@ pub fn relabel_deep_with_config(
                 .map(|_| {
                     s.spawn(move || {
                         let mut engine = SearchEngine::new(4);
-                        engine.eval_mode = eval_mode.clone();
+                        engine.set_eval_mode(eval_mode.clone());
                         engine.max_nodes = Some(max_nodes);
                         engine.use_book = false;
 

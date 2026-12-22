@@ -7,6 +7,8 @@ pub const NONE_EVAL: i16 = i16::MIN;
 pub const GENERATION_MASK: u8 = 0x3F;
 /// 1 キャッシュライン（64B = 4 × 16B）単位のバケットサイズ
 pub const TT_BUCKET_SIZE: usize = 4;
+/// Number of leading TT slots sampled by `hashfull()` (O(1) permille estimate).
+const HASHFULL_SAMPLE_SLOTS: usize = 1000;
 
 const MIN_VALID_EVAL: i32 = (i16::MIN as i32) + 1;
 const MAX_VALID_EVAL: i32 = i16::MAX as i32;
@@ -75,6 +77,11 @@ fn decode_static_eval(bits: u16) -> Option<i32> {
     } else {
         Some(i32::from(raw))
     }
+}
+
+#[inline(always)]
+fn unpack_generation(data: u64) -> u8 {
+    ((data >> 2) & u64::from(GENERATION_MASK)) as u8
 }
 
 #[inline(always)]
@@ -179,6 +186,23 @@ impl TranspositionTable {
         self.generation.load(Ordering::Relaxed) & GENERATION_MASK
     }
 
+    /// O(1) generation-aware permille occupancy estimate (0..=1000) over the first 1,000 TT slots.
+    pub fn hashfull(&self) -> u32 {
+        let sample = self.entries.len().min(HASHFULL_SAMPLE_SLOTS);
+        if sample == 0 {
+            return 0;
+        }
+        let current_gen = self.generation.load(Ordering::Relaxed) & GENERATION_MASK;
+        let mut occupied = 0usize;
+        for entry in &self.entries[..sample] {
+            let data = entry.data.load(Ordering::Relaxed);
+            if NodeType::from_tt_bits(data).is_some() && unpack_generation(data) == current_gen {
+                occupied += 1;
+            }
+        }
+        ((occupied * 1000) / sample) as u32
+    }
+
     #[inline(always)]
     pub fn probe(&self, hash: u64) -> Option<TTEntry> {
         let base = self.bucket_base(hash);
@@ -195,7 +219,7 @@ impl TranspositionTable {
             let Some(node_type) = NodeType::from_tt_bits(data) else {
                 continue;
             };
-            let generation = ((data >> 2) & u64::from(GENERATION_MASK)) as u8;
+            let generation = unpack_generation(data);
             let depth = ((data >> 8) & 0xFF) as u8;
             let score = decode_score(((data >> 16) & 0xFFFF) as u16);
             let static_eval = decode_static_eval(((data >> 32) & 0xFFFF) as u16);
@@ -244,7 +268,7 @@ impl TranspositionTable {
             };
 
             let existing_hash = existing_key ^ existing_data;
-            let ex_gen = ((existing_data >> 2) & u64::from(GENERATION_MASK)) as u8;
+            let ex_gen = unpack_generation(existing_data);
             let ex_depth = ((existing_data >> 8) & 0xFF) as u8;
 
             // 同一ハッシュの既存スロットを発見した場合はその場で更新（重複登録を防止）
@@ -479,5 +503,44 @@ mod tests {
         assert_eq!(recovered.score, 210);
         assert_eq!(recovered.static_eval, Some(180));
         assert_eq!(recovered.best_move, Some(mv));
+    }
+
+    #[test]
+    fn hashfull_samples_first_1000_slots_generation_aware() {
+        let tt = TranspositionTable::new(1);
+        assert_eq!(tt.hashfull(), 0);
+
+        let mv = Move::from_usi("7g7f").unwrap();
+        // Directly populate 100 entries in the first 1000 slots at gen 0, and 50 entries beyond slot 1000.
+        let data_g0 = pack_data(NodeType::Exact, 0, 4, 10, Some(5), mv.as_u16());
+        for i in 0..100usize {
+            let hash = 0x1000_0000_u64 + i as u64;
+            tt.entries[i].data.store(data_g0, Ordering::Relaxed);
+            tt.entries[i].key.store(hash ^ data_g0, Ordering::Relaxed);
+        }
+        for i in 1000..1050usize {
+            let hash = 0x2000_0000_u64 + i as u64;
+            tt.entries[i].data.store(data_g0, Ordering::Relaxed);
+            tt.entries[i].key.store(hash ^ data_g0, Ordering::Relaxed);
+        }
+        // Only the first 1000 slots are sampled -> 100 / 1000 = 100 permille.
+        assert_eq!(tt.hashfull(), 100);
+
+        // Advancing generation excludes stale gen-0 entries.
+        assert_eq!(tt.new_search(), 1);
+        assert_eq!(tt.hashfull(), 0);
+
+        // Populate all 1000 sampled slots with gen 1 -> capped at 1000 permille.
+        let data_g1 = pack_data(NodeType::LowerBound, 1, 5, -20, None, mv.as_u16());
+        for i in 0..1000usize {
+            let hash = 0x3000_0000_u64 + i as u64;
+            tt.entries[i].data.store(data_g1, Ordering::Relaxed);
+            tt.entries[i].key.store(hash ^ data_g1, Ordering::Relaxed);
+        }
+        assert_eq!(tt.hashfull(), 1000);
+
+        // clear() resets occupancy and generation to 0.
+        tt.clear();
+        assert_eq!(tt.hashfull(), 0);
     }
 }

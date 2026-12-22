@@ -14,7 +14,7 @@ pub use match_runner::{
     OvertimePolicy,
 };
 pub use sprt::{
-    PromotionVerdict, Sprt, SprtConfig, SprtStatus, elo_diff_from_win_rate,
+    PromotionVerdict, Sprt, SprtConfig, SprtMode, SprtStatus, elo_diff_from_win_rate,
     evaluate_promotion_verdict, win_rate,
 };
 pub use workspace::{GenerationMetrics, GenerationSummaryRow, LoopStoragePaths, LoopWorkspace};

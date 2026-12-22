@@ -1,6 +1,6 @@
 use super::engine::{MATE_SCORE, SearchContext, SearchEngine};
 use super::ordering::MoveOrderer;
-use super::pruning::{is_king_at_enemy_zone_border, is_king_entering_enemy_zone};
+use super::pruning::{is_king_at_enemy_zone_border, is_king_entering_enemy_zone, mate_1ply_mode};
 use crate::board::Position;
 use crate::movegen::MoveGenerator;
 use std::sync::atomic::Ordering;
@@ -46,6 +46,14 @@ fn quiescence_inner(
     // 入玉宣言勝ち（27 点法）: 非王手時に自玉が敵陣 3 段目以内かを 1 分岐で検査し成立時は勝ちスコア返却
     if pos.can_declare_win_not_in_check() {
         return MATE_SCORE - (ply as i32);
+    }
+
+    // 末端 1 手詰め検出（非王手・qply == 0・stand_pat / SEE 枝刈り前）: 玉近傍/包囲ガード付きの高速 1 手詰め判定
+    if qply == 0
+        && let Some(check_distant) = mate_1ply_mode(pos)
+        && MoveGenerator::has_mate_1ply(pos, check_distant)
+    {
+        return MATE_SCORE - (ply as i32 + 1);
     }
 
     // 王手されていない通常局面: 静的評価（立合いスコア）
@@ -107,7 +115,7 @@ fn quiescence_inner(
     alpha
 }
 
-/// 王手中の静止探索（非王手フレームからアウトライン化）: stand-pat 禁止、遅延合法性チェック付きで全回避手を探索
+/// 王手中の静止探索（非王手フレームからアウトライン化）: stand-pat 禁止、専用合法回避手生成で全回避手を探索
 #[inline(never)]
 fn quiescence_in_check(
     engine: &mut SearchEngine,
@@ -120,7 +128,10 @@ fn quiescence_in_check(
 ) -> i32 {
     let move_len = {
         let scratch = &mut engine.ply_move_scratch[ply];
-        MoveGenerator::generate_pseudo_legal_moves_into(pos, &mut scratch.raw);
+        MoveGenerator::generate_evasions_into(pos, &mut scratch.raw);
+        if scratch.raw.is_empty() {
+            return -MATE_SCORE + (ply as i32);
+        }
         MoveOrderer::score_into(
             &scratch.raw,
             &mut scratch.scored,
@@ -134,16 +145,12 @@ fn quiescence_in_check(
     };
 
     let mut best_score = -MATE_SCORE + (ply as i32);
-    let mut legal_moves = 0usize;
 
     for idx in 0..move_len {
         let scored = MoveOrderer::pick_best(&mut engine.ply_move_scratch[ply].scored, idx);
-        let Some(score) = engine.with_pseudo_legal_move(pos, scored.mv, ply + 1, |eng, p| {
+        let score = engine.with_move(pos, scored.mv, ply + 1, |eng, p| {
             -quiescence_inner(eng, p, -beta, -alpha, ply + 1, qply + 1, ctx)
-        }) else {
-            continue;
-        };
-        legal_moves += 1;
+        });
 
         if ctx.stop_flag.load(Ordering::Relaxed) {
             return 0;
@@ -160,9 +167,6 @@ fn quiescence_in_check(
         }
     }
 
-    if legal_moves == 0 {
-        return -MATE_SCORE + (ply as i32);
-    }
     best_score
 }
 
@@ -296,6 +300,130 @@ mod tests {
             score,
             MATE_SCORE - 6,
             "negative-SEE checking capture supplying 28th point must not be SEE-pruned in qsearch"
+        );
+    }
+
+    #[test]
+    fn quiescence_detects_1ply_mate_at_qply0_before_stand_pat_and_enforces_shogi_rules() {
+        // 1. 持ち駒打ち 1 手詰め (G*5b): stand_pat >= beta でも qply == 0 なら正確な MATE_SCORE - (ply + 1) を返す
+        let drop_mate_sfen = "4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 1";
+        let mut pos = Position::from_sfen(drop_mate_sfen).unwrap();
+        let mut eng = SearchEngine::new(2).with_use_book(false);
+        let stand_pat = eng.evaluate(&pos);
+        assert!(stand_pat > 100);
+        let score = run_qsearch_at(&mut eng, &mut pos, 50, 100, 4, 0);
+        assert_eq!(
+            score,
+            MATE_SCORE - 5,
+            "G*5b 1-ply drop mate at ply=4, qply=0 must return exact 27_995 even when stand_pat >= beta"
+        );
+
+        // 2. qply > 0 では 1 手詰め検出を行わず stand_pat (beta カット) を返す
+        let mut pos_q1 = Position::from_sfen(drop_mate_sfen).unwrap();
+        let mut eng_q1 = SearchEngine::new(2).with_use_book(false);
+        let score_q1 = run_qsearch_at(&mut eng_q1, &mut pos_q1, 50, 100, 4, 1);
+        assert_eq!(
+            score_q1, 100,
+            "qply > 0 must not invoke mate_1ply and must fall through to stand_pat cutoff"
+        );
+
+        // 3. 盤上静手 1 手詰め (4c5b): 捕獲なしで stand_pat < alpha でも正確に検出する
+        let quiet_mate_sfen = "4k4/3p1p3/4GG3/9/9/9/r1r1g1g2/9/4K4 b - 1";
+        let mut pos_quiet = Position::from_sfen(quiet_mate_sfen).unwrap();
+        let mut eng_quiet = SearchEngine::new(2).with_use_book(false);
+        assert!(eng_quiet.evaluate(&pos_quiet) < 0);
+        let quiet_score = run_qsearch_at(&mut eng_quiet, &mut pos_quiet, -INF, INF, 3, 0);
+        assert_eq!(quiet_score, MATE_SCORE - 4);
+
+        // 4. 打ち歩詰め（P*5b）は反則のため 1 手詰めとして検出しない
+        let uchifuzume_sfen = "3lkl3/3p1p3/4G4/9/9/9/9/9/4K4 b P 1";
+        let mut pos_uchi = Position::from_sfen(uchifuzume_sfen).unwrap();
+        let mut eng_uchi = SearchEngine::new(2).with_use_book(false);
+        let uchi_eval = eng_uchi.evaluate(&pos_uchi);
+        let uchi_score = run_qsearch_at(&mut eng_uchi, &mut pos_uchi, -INF, INF, 2, 0);
+        assert_eq!(
+            uchi_score, uchi_eval,
+            "illegal pawn-drop mate (uchifuzume) must NOT be scored as 1-ply mate"
+        );
+
+        // 5. ピンされた攻撃駒による見かけの 1 手詰め（非合法）は検出しない
+        //    4h 桂は 5f に紐づくが成れないため 4h5f は王手にならない。
+        //    8g 先手玉を 7i へ外せば 4g5f は 1 手詰めだが、8g 先手玉では 3g 後手飛に横ピンされ非合法。
+        let pinned_sfen = "9/9/9/3lnl3/3pkp3/3s1s3/1K3Gr2/5N3/9 b - 1";
+        let mut pos_pin = Position::from_sfen(pinned_sfen).unwrap();
+        assert!(!pos_pin.is_in_check(crate::types::Color::Black));
+        assert!(!pos_pin.is_in_check(crate::types::Color::White));
+        let mate_mv = Move::from_usi("4g5f").unwrap();
+        assert!(
+            !MoveGenerator::generate_legal_moves(&mut pos_pin).contains(&mate_mv),
+            "4g5f must be illegal due to horizontal pin by 3g rook"
+        );
+        // 4g3g（飛車取り）のみ展開され、ピンされた 4g5f は 1 手詰めとして検出されない
+        assert!(
+            !MoveGenerator::has_mate_1ply(&mut pos_pin, true),
+            "pinned Gold 4g5f must NOT be detected as a legal 1-ply mate"
+        );
+        let mut eng_pin = SearchEngine::new(2).with_use_book(false);
+        let pin_eval = eng_pin.evaluate(&pos_pin);
+        assert_eq!(
+            run_qsearch_at(&mut eng_pin, &mut pos_pin, -INF, INF, 2, MAX_QSEARCH_PLY),
+            pin_eval,
+            "pinned position with qply=MAX_QSEARCH_PLY must return exact stand_pat"
+        );
+        // Sanity check: actual qply=0 capture (4g3g) returns -1524 (non-mate), never MATE_SCORE - 3
+        let mut eng_pin_q0 = SearchEngine::new(2).with_use_book(false);
+        assert_eq!(
+            run_qsearch_at(&mut eng_pin_q0, &mut pos_pin, -INF, INF, 2, 0),
+            -1524,
+            "qply=0 on pinned fixture must resolve 4g3g capture cleanly instead of reporting mate"
+        );
+        // Sanity check: moving the Black king out of the pin makes 4g5f an exact 1-ply mate
+        let unpinned_sfen = "9/9/9/3lnl3/3pkp3/3s1s3/5Gr2/5N3/2K6 b - 1";
+        let mut pos_unpin = Position::from_sfen(unpinned_sfen).unwrap();
+        assert!(MoveGenerator::generate_legal_moves(&mut pos_unpin).contains(&mate_mv));
+        let mut eng_unpin = SearchEngine::new(2).with_use_book(false);
+        assert_eq!(
+            run_qsearch_at(&mut eng_unpin, &mut pos_unpin, -INF, INF, 2, 0),
+            MATE_SCORE - 3
+        );
+
+        // 6. 入玉宣言勝ち (MATE_SCORE - ply) は 1 手詰め (MATE_SCORE - (ply + 1)) より優先される
+        let mut decl_mate_pos =
+            Position::from_sfen("RRBBGGGGK/SS7/9/9/9/9/3p1p3/4k4/9 b G2P 1").unwrap();
+        assert!(!decl_mate_pos.is_in_check(crate::types::Color::Black));
+        assert!(!decl_mate_pos.is_in_check(crate::types::Color::White));
+        assert!(decl_mate_pos.can_declare_win());
+        let mut eng_decl = SearchEngine::new(2).with_use_book(false);
+        assert_eq!(
+            run_qsearch_at(&mut eng_decl, &mut decl_mate_pos, -INF, INF, 5, 0),
+            MATE_SCORE - 5,
+            "27-point entering-king declaration win must take precedence over mate_1ply"
+        );
+
+        // 7. 4 回同一局面（通常千日手 = 0）は 1 手詰め検出より優先される
+        let mut rep_pos = Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 1").unwrap();
+        let cycle = [
+            Move::from_usi("5i4i").unwrap(),
+            Move::from_usi("5a4a").unwrap(),
+            Move::from_usi("4i5i").unwrap(),
+            Move::from_usi("4a5a").unwrap(),
+        ];
+        for _ in 0..3 {
+            for mv in cycle {
+                assert!(
+                    MoveGenerator::generate_legal_moves(&mut rep_pos).contains(&mv),
+                    "repetition cycle move {} must be legal",
+                    mv.to_usi()
+                );
+                rep_pos.do_move(mv);
+            }
+        }
+        assert!(rep_pos.repetition_count() >= 4);
+        let mut eng_rep = SearchEngine::new(2).with_use_book(false);
+        assert_eq!(
+            run_qsearch_at(&mut eng_rep, &mut rep_pos, -INF, INF, 4, 0),
+            0,
+            "fourfold repetition must take precedence over mate_1ply"
         );
     }
 }

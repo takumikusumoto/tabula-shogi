@@ -2,7 +2,9 @@ mod common;
 
 #[cfg(test)]
 mod tests {
-    use super::common::TestTempDir;
+    use super::common::{
+        SFEN_MATE_1PLY_PLY1, SFEN_MATE_3PLY, SFEN_UCHIFUZUME, TestTempDir, UsiProc,
+    };
     use tabula_shogi::types::{Color, Move, PieceType, Square};
     use tabula_shogi::{MoveGenerator, Position};
 
@@ -131,7 +133,7 @@ mod tests {
 
         let mut engine = SearchEngine::new(4);
         let tc = TimeControl {
-            byoyomi: Some(100), // 100ms
+            byoyomi: Some(1_000),
             ..Default::default()
         };
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -228,8 +230,7 @@ mod tests {
     fn test_dfpn_1_ply_mate() {
         use tabula_shogi::search::DfpnSolver;
 
-        let sfen = "4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 1";
-        let mut pos = Position::from_sfen(sfen).expect("Valid 1-ply mate SFEN");
+        let mut pos = Position::from_sfen(SFEN_MATE_1PLY_PLY1).expect("Valid 1-ply mate SFEN");
 
         let mut solver = DfpnSolver::new(10000);
         let (is_mate, mate_move) = solver.solve(&mut pos);
@@ -701,83 +702,10 @@ mod tests {
 
     #[test]
     fn test_usi_binary_pipe_protocol_ownbook_nodes_depth_and_flush() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::process::{Child, ChildStdin, Command, Stdio};
-        use std::sync::mpsc::{self, Receiver};
-        use std::time::{Duration, Instant};
-
-        struct UsiProcessGuard {
-            child: Child,
-            stdin: Option<ChildStdin>,
-            rx: Receiver<String>,
-        }
-
-        impl UsiProcessGuard {
-            fn spawn() -> Self {
-                let mut child = Command::new(env!("CARGO_BIN_EXE_tabula-shogi"))
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .expect("failed to spawn tabula-shogi binary");
-                let stdin = child.stdin.take().expect("child stdin must be piped");
-                let stdout = child.stdout.take().expect("child stdout must be piped");
-                let (tx, rx) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let reader = BufReader::new(stdout);
-                    for line in reader.lines().map_while(Result::ok) {
-                        if tx.send(line).is_err() {
-                            break;
-                        }
-                    }
-                });
-                Self {
-                    child,
-                    stdin: Some(stdin),
-                    rx,
-                }
-            }
-
-            fn send(&mut self, cmd: &str) {
-                let stdin = self.stdin.as_mut().expect("stdin already closed");
-                writeln!(stdin, "{cmd}").expect("failed to write USI command");
-                stdin.flush().expect("failed to flush USI stdin");
-            }
-
-            fn read_until(
-                &self,
-                predicate: impl Fn(&str) -> bool,
-                timeout: Duration,
-            ) -> Vec<String> {
-                let deadline = Instant::now() + timeout;
-                let mut lines = Vec::new();
-                loop {
-                    let remaining = deadline.checked_duration_since(Instant::now()).expect(
-                        "timed out waiting for USI response (possible missing stdout flush)",
-                    );
-                    let line = self
-                        .rx
-                        .recv_timeout(remaining)
-                        .expect("timed out or EOF waiting for USI response");
-                    let matched = predicate(&line);
-                    lines.push(line);
-                    if matched {
-                        return lines;
-                    }
-                }
-            }
-        }
-
-        impl Drop for UsiProcessGuard {
-            fn drop(&mut self) {
-                self.stdin.take();
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-            }
-        }
+        use std::time::Duration;
 
         let timeout = Duration::from_secs(10);
-        let mut proc = UsiProcessGuard::spawn();
+        let mut proc = UsiProc::spawn();
 
         // 1. usi -> OwnBook オプション宣言と usiok 即時受信
         proc.send("usi");
@@ -845,13 +773,23 @@ mod tests {
             "bestmove from go depth 2 must be legal: {bm_depth2}"
         );
 
-        fn extract_info_nodes(line: &str) -> u64 {
+        fn extract_info_field(line: &str, key: &str) -> u64 {
             line.split_whitespace()
-                .skip_while(|&t| t != "nodes")
+                .skip_while(|&t| t != key)
                 .nth(1)
-                .expect("info line must have nodes field")
+                .unwrap_or_else(|| panic!("info line must have {key} field: {line}"))
                 .parse()
-                .expect("nodes must be integer")
+                .unwrap_or_else(|_| panic!("{key} must be integer: {line}"))
+        }
+
+        for line in &depth2_lines {
+            if line.starts_with("info depth ") {
+                let hf = extract_info_field(line, "hashfull");
+                assert!(
+                    hf <= 1000,
+                    "hashfull permille must be within 0..=1000, got {hf} in: {line}"
+                );
+            }
         }
 
         // 5. go nodes 20 -> ノード上限内で合法手を返し、後続の go depth 2 へ漏洩しない
@@ -860,7 +798,7 @@ mod tests {
         let nodes_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
         for line in &nodes_lines {
             if line.starts_with("info depth ") {
-                let nodes_val = extract_info_nodes(line);
+                let nodes_val = extract_info_field(line, "nodes");
                 assert!(
                     nodes_val <= 20,
                     "go nodes 20 must not report nodes > 20, got {nodes_val}"
@@ -884,7 +822,7 @@ mod tests {
             .iter()
             .find(|l| l.starts_with("info depth 2 "))
             .expect("follow-up go depth 2 must reach depth 2 without leaked node cap");
-        let post_nodes_val = extract_info_nodes(depth2_info);
+        let post_nodes_val = extract_info_field(depth2_info, "nodes");
         assert!(
             post_nodes_val > 20,
             "follow-up go depth 2 must search beyond prior 20-node limit (got {post_nodes_val})"
@@ -917,7 +855,7 @@ mod tests {
         let threaded_nodes_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
         for line in &threaded_nodes_lines {
             if line.starts_with("info depth ") {
-                let nodes_val = extract_info_nodes(line);
+                let nodes_val = extract_info_field(line, "nodes");
                 assert!(
                     nodes_val <= 20,
                     "Threads=2 go nodes 20 must not report nodes > 20, got {nodes_val}"
@@ -934,8 +872,59 @@ mod tests {
             "Threads=2 go nodes 20 must return legal move: {bm_threaded_nodes}"
         );
 
+        // 6b. Threads=4 連続 go で hashfull が出力され、go nodes 20 が 1T と同一決定論になる
+        proc.send("usinewgame");
+        proc.send("setoption name Threads value 1");
+        proc.send("isready");
+        proc.read_until(|l| l == "readyok", timeout);
+        proc.send("position startpos moves 7g7f 3c3d");
+        proc.send("go nodes 20");
+        let t1_det_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        let t1_det_bm = t1_det_lines.last().unwrap().clone();
+        let t1_det_nodes: Vec<u64> = t1_det_lines
+            .iter()
+            .filter(|l| l.starts_with("info depth "))
+            .map(|l| extract_info_field(l, "nodes"))
+            .collect();
+
+        proc.send("usinewgame");
+        proc.send("setoption name Threads value 4");
+        proc.send("isready");
+        proc.read_until(|l| l == "readyok", timeout);
+        proc.send("position startpos moves 7g7f 3c3d");
+        proc.send("go nodes 20");
+        let t4_nodes_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        let t4_det_nodes: Vec<u64> = t4_nodes_lines
+            .iter()
+            .filter(|l| l.starts_with("info depth "))
+            .map(|l| {
+                assert!(extract_info_field(l, "hashfull") <= 1000);
+                let n = extract_info_field(l, "nodes");
+                assert!(n <= 20, "Threads=4 go nodes 20 must not exceed 20, got {n}");
+                n
+            })
+            .collect();
+        assert_eq!(
+            t4_nodes_lines.last().unwrap(),
+            &t1_det_bm,
+            "Threads=4 go nodes 20 bestmove must match Threads=1 deterministically"
+        );
+        assert_eq!(
+            t4_det_nodes, t1_det_nodes,
+            "Threads=4 go nodes 20 node trace must match Threads=1 deterministically"
+        );
+
+        proc.send("position startpos");
+        proc.send("go depth 2");
+        let t4_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        let t4_d2 = t4_lines
+            .iter()
+            .find(|l| l.starts_with("info depth 2 "))
+            .expect("Threads=4 go depth 2 must emit info depth 2");
+        assert!(extract_info_field(t4_d2, "hashfull") <= 1000);
+
         // 7. 1手詰め局面: Threads=2 でも go nodes 1 は dfpn_precheck を経由せず、go mate は checkmate を即座に返す
-        proc.send("position sfen 4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 1");
+        proc.send(&format!("position sfen {SFEN_MATE_1PLY_PLY1}"));
         proc.send("go nodes 1");
         let mate_nodes_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
         assert!(
@@ -946,7 +935,7 @@ mod tests {
             mate_nodes_lines
         );
         let mate_legal = MoveGenerator::generate_legal_moves(
-            &mut Position::from_sfen("4k4/3p1p3/4G4/9/9/9/9/9/4K4 b G 1").unwrap(),
+            &mut Position::from_sfen(SFEN_MATE_1PLY_PLY1).unwrap(),
         );
         let bm_mate_nodes = mate_nodes_lines
             .last()
@@ -1603,80 +1592,7 @@ mod tests {
 
     #[test]
     fn test_usi_entering_king_declaration_win_and_go_mate_non_interference() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::process::{Child, ChildStdin, Command, Stdio};
-        use std::sync::mpsc::{self, Receiver};
-        use std::time::{Duration, Instant};
-
-        struct UsiProc {
-            child: Child,
-            stdin: Option<ChildStdin>,
-            rx: Receiver<String>,
-        }
-
-        impl UsiProc {
-            fn spawn() -> Self {
-                let mut child = Command::new(env!("CARGO_BIN_EXE_tabula-shogi"))
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .expect("failed to spawn tabula-shogi binary");
-                let stdin = child.stdin.take().expect("child stdin must be piped");
-                let stdout = child.stdout.take().expect("child stdout must be piped");
-                let (tx, rx) = mpsc::channel();
-                std::thread::spawn(move || {
-                    let reader = BufReader::new(stdout);
-                    for line in reader.lines().map_while(Result::ok) {
-                        if tx.send(line).is_err() {
-                            break;
-                        }
-                    }
-                });
-                Self {
-                    child,
-                    stdin: Some(stdin),
-                    rx,
-                }
-            }
-
-            fn send(&mut self, cmd: &str) {
-                let stdin = self.stdin.as_mut().expect("stdin already closed");
-                writeln!(stdin, "{cmd}").expect("failed to write USI command");
-                stdin.flush().expect("failed to flush USI stdin");
-            }
-
-            fn read_until(
-                &self,
-                predicate: impl Fn(&str) -> bool,
-                timeout: Duration,
-            ) -> Vec<String> {
-                let deadline = Instant::now() + timeout;
-                let mut lines = Vec::new();
-                loop {
-                    let remaining = deadline
-                        .checked_duration_since(Instant::now())
-                        .expect("timed out waiting for USI response");
-                    let line = self
-                        .rx
-                        .recv_timeout(remaining)
-                        .expect("timed out or EOF waiting for USI response");
-                    let matched = predicate(&line);
-                    lines.push(line);
-                    if matched {
-                        return lines;
-                    }
-                }
-            }
-        }
-
-        impl Drop for UsiProc {
-            fn drop(&mut self) {
-                self.stdin.take();
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-            }
-        }
+        use std::time::Duration;
 
         let timeout = Duration::from_secs(10);
         let mut proc = UsiProc::spawn();
@@ -1736,7 +1652,8 @@ mod tests {
         );
 
         // 4. `go mate` on a pure declaration-win position (no checkmate) returns checkmate nomate
-        let black_decl_only = "K4+P+L+N+S/3GGSS2/4PP3/9/9/9/9/9/8k b 2R1B3P 1";
+        //    (Replaces the earlier `2R1B3P` hand fixture where `B*3g` is actually a forced mate.)
+        let black_decl_only = "KRRBBGGGG/PPPPPPPPP/SS7/9/9/9/9/9/8k b - 1";
         proc.send(&format!("position sfen {black_decl_only}"));
         proc.send("go mate");
         let nomate_lines = proc.read_until(|l| l.starts_with("checkmate "), timeout);
@@ -1772,6 +1689,64 @@ mod tests {
                 .is_some_and(|l| l.starts_with("bestmove ") && l != "bestmove win"),
             "subsequent startpos search must return normal move, got: {:?}",
             follow_lines
+        );
+
+        proc.send("quit");
+        proc.stdin.take();
+        let status = proc.child.wait().expect("failed to wait for child exit");
+        assert!(status.success(), "engine must exit cleanly on quit");
+    }
+
+    #[test]
+    fn test_usi_dfpn_multi_ply_mate_pv_and_uchifuzume_nomate() {
+        use std::time::Duration;
+
+        let mut proc = UsiProc::spawn();
+        let timeout = Duration::from_secs(10);
+        proc.send("usi");
+        proc.read_until(|l| l == "usiok", timeout);
+        proc.send("setoption name OwnBook value false");
+        proc.send("setoption name USI_Hash value 16");
+        proc.send("isready");
+        proc.read_until(|l| l == "readyok", timeout);
+
+        // 1. 3-ply mate via `go byoyomi 3000` emits `info score mate 3 pv <m1> <m2> <m3>`.
+        proc.send(&format!("position sfen {SFEN_MATE_3PLY}"));
+        proc.send("go byoyomi 3000");
+        let go_lines = proc.read_until(|l| l.starts_with("bestmove "), timeout);
+        let info_line = go_lines
+            .iter()
+            .find(|l| l.starts_with("info score mate 3 pv "))
+            .unwrap_or_else(|| panic!("expected 'info score mate 3 pv ...', got: {go_lines:?}"));
+        let pv_tokens: Vec<&str> = info_line
+            .strip_prefix("info score mate 3 pv ")
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        assert_eq!(pv_tokens.len(), 3, "expected 3-ply PV, got: {info_line}");
+
+        // 2. `go mate` on the same position reuses the flat table and emits full 3-move PV.
+        proc.send("go mate");
+        let mate_lines = proc.read_until(|l| l.starts_with("checkmate "), timeout);
+        let checkmate_line = mate_lines.last().unwrap();
+        let cm_tokens: Vec<&str> = checkmate_line
+            .strip_prefix("checkmate ")
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        assert_eq!(
+            cm_tokens.len(),
+            3,
+            "expected 3-ply checkmate PV, got: {checkmate_line}"
+        );
+
+        // 3. Consecutive `go mate` on uchifuzume returns `checkmate nomate`.
+        proc.send(&format!("position sfen {SFEN_UCHIFUZUME}"));
+        proc.send("go mate");
+        let uchi_lines = proc.read_until(|l| l.starts_with("checkmate "), timeout);
+        assert_eq!(
+            uchi_lines.last().map(String::as_str),
+            Some("checkmate nomate")
         );
 
         proc.send("quit");

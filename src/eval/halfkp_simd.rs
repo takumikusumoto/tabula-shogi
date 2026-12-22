@@ -84,6 +84,45 @@ pub fn add_weights_batch(acc: &mut [i32; HALFKP_HIDDEN_SIZE], rows: &[&[i16; HAL
     add_weights_batch_scalar(acc, rows);
 }
 
+/// Portable scalar reference: adds `add_rows` and subtracts `sub_rows` from `acc` in-place
+/// using wrapping `i32` arithmetic.
+#[inline(never)]
+pub fn apply_delta_batches_scalar(
+    acc: &mut [i32; HALFKP_HIDDEN_SIZE],
+    add_rows: &[&[i16; HALFKP_HIDDEN_SIZE]],
+    sub_rows: &[&[i16; HALFKP_HIDDEN_SIZE]],
+) {
+    for &row in add_rows {
+        for (a, &w) in acc.iter_mut().zip(row.iter()) {
+            *a = a.wrapping_add(w as i32);
+        }
+    }
+    for &row in sub_rows {
+        for (a, &w) in acc.iter_mut().zip(row.iter()) {
+            *a = a.wrapping_sub(w as i32);
+        }
+    }
+}
+
+/// Runtime-dispatched single-pass register-blocked batch add/sub update for Finny Table refreshes.
+#[inline]
+pub fn apply_delta_batches(
+    acc: &mut [i32; HALFKP_HIDDEN_SIZE],
+    add_rows: &[&[i16; HALFKP_HIDDEN_SIZE]],
+    sub_rows: &[&[i16; HALFKP_HIDDEN_SIZE]],
+) {
+    if add_rows.is_empty() && sub_rows.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: Runtime CPU feature detection above confirmed AVX2 support on this x86_64 host.
+        unsafe { apply_delta_batches_avx2(acc, add_rows, sub_rows) };
+        return;
+    }
+    apply_delta_batches_scalar(acc, add_rows, sub_rows);
+}
+
 /// Portable scalar reference: `dst[i] = src[i] - sub0[i] + add0[i]`.
 #[inline(never)]
 pub fn fused_sub1_add1_scalar(
@@ -483,6 +522,132 @@ unsafe fn add_weights_batch_avx2(
                     _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 48) as *const __m128i)),
                 );
                 a7 = _mm256_add_epi32(
+                    a7,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 56) as *const __m128i)),
+                );
+            }
+        }
+
+        // SAFETY: `base + 0..64` is in bounds for `acc` (128 `i32`s); unaligned stores avoid UB.
+        unsafe {
+            _mm256_storeu_si256(acc_ptr.add(base) as *mut __m256i, a0);
+            _mm256_storeu_si256(acc_ptr.add(base + 8) as *mut __m256i, a1);
+            _mm256_storeu_si256(acc_ptr.add(base + 16) as *mut __m256i, a2);
+            _mm256_storeu_si256(acc_ptr.add(base + 24) as *mut __m256i, a3);
+            _mm256_storeu_si256(acc_ptr.add(base + 32) as *mut __m256i, a4);
+            _mm256_storeu_si256(acc_ptr.add(base + 40) as *mut __m256i, a5);
+            _mm256_storeu_si256(acc_ptr.add(base + 48) as *mut __m256i, a6);
+            _mm256_storeu_si256(acc_ptr.add(base + 56) as *mut __m256i, a7);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn apply_delta_batches_avx2(
+    acc: &mut [i32; HALFKP_HIDDEN_SIZE],
+    add_rows: &[&[i16; HALFKP_HIDDEN_SIZE]],
+    sub_rows: &[&[i16; HALFKP_HIDDEN_SIZE]],
+) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_loadu_si128, _mm256_add_epi32, _mm256_cvtepi16_epi32,
+        _mm256_loadu_si256, _mm256_storeu_si256, _mm256_sub_epi32,
+    };
+
+    let acc_ptr = acc.as_mut_ptr();
+
+    for half in 0..2 {
+        let base = half * 64;
+        // SAFETY: `HALFKP_HIDDEN_SIZE == 128`, `base` is 0 or 64, so `base + 0..64` is in
+        // bounds for `acc` (64 `i32`s = 256 B). Unaligned loads avoid alignment UB.
+        let (mut a0, mut a1, mut a2, mut a3, mut a4, mut a5, mut a6, mut a7) = unsafe {
+            (
+                _mm256_loadu_si256(acc_ptr.add(base) as *const __m256i),
+                _mm256_loadu_si256(acc_ptr.add(base + 8) as *const __m256i),
+                _mm256_loadu_si256(acc_ptr.add(base + 16) as *const __m256i),
+                _mm256_loadu_si256(acc_ptr.add(base + 24) as *const __m256i),
+                _mm256_loadu_si256(acc_ptr.add(base + 32) as *const __m256i),
+                _mm256_loadu_si256(acc_ptr.add(base + 40) as *const __m256i),
+                _mm256_loadu_si256(acc_ptr.add(base + 48) as *const __m256i),
+                _mm256_loadu_si256(acc_ptr.add(base + 56) as *const __m256i),
+            )
+        };
+
+        for &row in add_rows {
+            let p = row.as_ptr();
+            // SAFETY: Each `row` has length `HALFKP_HIDDEN_SIZE == 128`, so `base + 0..64`
+            // (64 `i16`s = 128 B) is strictly in bounds. Unaligned loads avoid alignment UB.
+            unsafe {
+                a0 = _mm256_add_epi32(
+                    a0,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base) as *const __m128i)),
+                );
+                a1 = _mm256_add_epi32(
+                    a1,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 8) as *const __m128i)),
+                );
+                a2 = _mm256_add_epi32(
+                    a2,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 16) as *const __m128i)),
+                );
+                a3 = _mm256_add_epi32(
+                    a3,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 24) as *const __m128i)),
+                );
+                a4 = _mm256_add_epi32(
+                    a4,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 32) as *const __m128i)),
+                );
+                a5 = _mm256_add_epi32(
+                    a5,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 40) as *const __m128i)),
+                );
+                a6 = _mm256_add_epi32(
+                    a6,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 48) as *const __m128i)),
+                );
+                a7 = _mm256_add_epi32(
+                    a7,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 56) as *const __m128i)),
+                );
+            }
+        }
+
+        for &row in sub_rows {
+            let p = row.as_ptr();
+            // SAFETY: Each `row` has length `HALFKP_HIDDEN_SIZE == 128`, so `base + 0..64`
+            // (64 `i16`s = 128 B) is strictly in bounds. Unaligned loads avoid alignment UB.
+            unsafe {
+                a0 = _mm256_sub_epi32(
+                    a0,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base) as *const __m128i)),
+                );
+                a1 = _mm256_sub_epi32(
+                    a1,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 8) as *const __m128i)),
+                );
+                a2 = _mm256_sub_epi32(
+                    a2,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 16) as *const __m128i)),
+                );
+                a3 = _mm256_sub_epi32(
+                    a3,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 24) as *const __m128i)),
+                );
+                a4 = _mm256_sub_epi32(
+                    a4,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 32) as *const __m128i)),
+                );
+                a5 = _mm256_sub_epi32(
+                    a5,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 40) as *const __m128i)),
+                );
+                a6 = _mm256_sub_epi32(
+                    a6,
+                    _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 48) as *const __m128i)),
+                );
+                a7 = _mm256_sub_epi32(
                     a7,
                     _mm256_cvtepi16_epi32(_mm_loadu_si128(p.add(base + 56) as *const __m128i)),
                 );
@@ -1047,6 +1212,87 @@ mod tests {
             fused_sub2_add1_in_place(dst_simd, sub0, sub1, add0);
             fused_sub2_add1_in_place_scalar(dst_scalar, sub0, sub1, add0);
             assert_eq!(dst_simd, dst_scalar, "fused_sub2_add1_in_place iter={iter}");
+        }
+    }
+
+    #[test]
+    fn apply_delta_batches_matches_scalar_on_mixed_empty_unaligned_and_extreme_values() {
+        let mut rng = Lcg(0xF1AA_7AB1_E012_3456);
+        let mut add_storage = vec![[0i16; HALFKP_HIDDEN_SIZE + 1]; 40];
+        let mut sub_storage = vec![[0i16; HALFKP_HIDDEN_SIZE + 1]; 40];
+        for (r_idx, row) in add_storage.iter_mut().enumerate() {
+            for (i, w) in row.iter_mut().enumerate() {
+                *w = match r_idx {
+                    0 => i16::MAX,
+                    1 => i16::MIN,
+                    2 => -i16::MAX,
+                    _ => rng.next_i16().wrapping_add(i as i16),
+                };
+            }
+        }
+        for (r_idx, row) in sub_storage.iter_mut().enumerate() {
+            for (i, w) in row.iter_mut().enumerate() {
+                *w = match r_idx {
+                    0 => i16::MIN,
+                    1 => i16::MAX,
+                    2 => -i16::MAX,
+                    _ => rng.next_i16().wrapping_sub(i as i16),
+                };
+            }
+        }
+
+        let cases = [
+            (0usize, 0usize, 0usize),
+            (1, 0, 0),
+            (0, 1, 1),
+            (1, 1, 0),
+            (5, 3, 1),
+            (3, 7, 0),
+            (16, 16, 1),
+            (40, 40, 0),
+            (39, 40, 1),
+        ];
+
+        let mut base_buf = [0i32; HALFKP_HIDDEN_SIZE + 1];
+        for (case_idx, &(add_n, sub_n, off)) in cases.iter().enumerate() {
+            for (i, v) in base_buf.iter_mut().enumerate() {
+                *v = if case_idx % 2 == 0 {
+                    match i % 4 {
+                        0 => i32::MAX,
+                        1 => i32::MIN,
+                        2 => 0,
+                        _ => -4096,
+                    }
+                } else {
+                    rng.next_i32_range(-500_000, 500_000)
+                };
+            }
+
+            let mut simd_buf = base_buf;
+            let mut scalar_buf = base_buf;
+            let add_refs: Vec<&[i16; HALFKP_HIDDEN_SIZE]> = add_storage[..add_n]
+                .iter()
+                .map(|r| r[off..off + HALFKP_HIDDEN_SIZE].try_into().unwrap())
+                .collect();
+            let sub_refs: Vec<&[i16; HALFKP_HIDDEN_SIZE]> = sub_storage[..sub_n]
+                .iter()
+                .map(|r| r[off..off + HALFKP_HIDDEN_SIZE].try_into().unwrap())
+                .collect();
+            let acc_simd: &mut [i32; HALFKP_HIDDEN_SIZE] = (&mut simd_buf
+                [off..off + HALFKP_HIDDEN_SIZE])
+                .try_into()
+                .unwrap();
+            let acc_scalar: &mut [i32; HALFKP_HIDDEN_SIZE] = (&mut scalar_buf
+                [off..off + HALFKP_HIDDEN_SIZE])
+                .try_into()
+                .unwrap();
+
+            apply_delta_batches(acc_simd, &add_refs, &sub_refs);
+            apply_delta_batches_scalar(acc_scalar, &add_refs, &sub_refs);
+            assert_eq!(
+                acc_simd, acc_scalar,
+                "apply_delta_batches mismatch for add_n={add_n}, sub_n={sub_n}, off={off}"
+            );
         }
     }
 }

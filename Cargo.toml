@@ -1,11 +1,12 @@
 [package]
 name = "tabula-shogi"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.98"
 authors = ["Takumi Kusumoto"]
 description = "A pure scratch-built USI Shogi Engine using zero external weights or OSS search, learning purely via self-play (Tabula Rasa)"
 license = "MIT"
+default-run = "tabula-shogi"
 
 [dependencies]
 encoding_rs = "0.8.41"
